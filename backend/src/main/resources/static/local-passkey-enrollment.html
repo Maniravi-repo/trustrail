@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TrustRail Local Passkey Enrollment</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #18232f; background: #f3f6f8; }
+    body { margin: 0; padding: 40px 18px; }
+    main { max-width: 620px; margin: 0 auto; padding: 28px; background: white; border: 1px solid #d7e0e6; border-radius: 14px; box-shadow: 0 12px 32px #19364c12; }
+    h1 { font-size: 1.55rem; margin: 0 0 8px; }
+    p { color: #526271; }
+    label { display: block; margin: 18px 0 6px; font-weight: 650; }
+    select, input { box-sizing: border-box; width: 100%; padding: 11px 12px; border: 1px solid #aebcc7; border-radius: 7px; font: inherit; }
+    button { margin-top: 20px; border: 0; border-radius: 7px; padding: 11px 16px; font: inherit; font-weight: 650; color: white; background: #155d78; cursor: pointer; }
+    button:disabled { opacity: .48; cursor: default; }
+    .note { margin-top: 22px; padding: 13px 15px; background: #eef7fa; border-left: 3px solid #3285a0; border-radius: 4px; }
+    #status { min-height: 1.5em; margin-top: 18px; color: #164b63; white-space: pre-wrap; }
+    .small { font-size: .9rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Enroll a local passkey</h1>
+  <p>Register a browser passkey for a TrustRail local user. This page sends sign-in details only to the local Keycloak issuer and the passkey response only to the local TrustRail API.</p>
+
+  <label for="username">Local user</label>
+  <select id="username">
+    <option value="finance-approver">finance-approver</option>
+    <option value="local-admin">local-admin</option>
+  </select>
+
+  <label for="password">Local-only password</label>
+  <input id="password" type="password" autocomplete="current-password">
+
+  <button id="login">Sign in to local Keycloak</button>
+  <button id="enroll" disabled>Register passkey</button>
+
+  <div class="note small">Registering a passkey creates a persistent credential for the selected local account. Your browser or operating system may ask you to confirm with Windows Hello or another authenticator.</div>
+  <div id="status" role="status" aria-live="polite"></div>
+</main>
+<script>
+(() => {
+  const tenantId = '7e1e20b3-1ae6-4c7b-817e-d55ddb388801';
+  const issuer = 'http://localhost:8082/realms/trustrail-local';
+  const apiBase = `${window.location.origin}/api/v1`;
+  let accessToken = null;
+  const status = document.getElementById('status');
+  const loginButton = document.getElementById('login');
+  const enrollButton = document.getElementById('enroll');
+
+  function show(message) { status.textContent = message; }
+  async function readResponse(response) {
+    const body = await response.text();
+    if (!response.ok) throw new Error(`${response.status}: ${body || response.statusText}`);
+    return body ? JSON.parse(body) : null;
+  }
+  async function apiPost(path, body) {
+    const headers = { 'Authorization': `Bearer ${accessToken}`, 'X-Tenant-ID': tenantId };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const response = await fetch(`${apiBase}${path}`, {
+      method: 'POST',
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    return readResponse(response);
+  }
+  function fromBase64Url(value) {
+    const base64 = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4);
+    const binary = atob(base64);
+    return Uint8Array.from(binary, character => character.charCodeAt(0)).buffer;
+  }
+  function toBase64Url(value) {
+    const bytes = new Uint8Array(value);
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+  function credentialJson(credential) {
+    return {
+      id: credential.id,
+      rawId: toBase64Url(credential.rawId),
+      type: credential.type,
+      response: {
+        clientDataJSON: toBase64Url(credential.response.clientDataJSON),
+        attestationObject: toBase64Url(credential.response.attestationObject),
+        transports: credential.response.getTransports ? credential.response.getTransports() : []
+      },
+      clientExtensionResults: credential.getClientExtensionResults()
+    };
+  }
+
+  loginButton.addEventListener('click', async () => {
+    loginButton.disabled = true;
+    show('Signing in to the configured local Keycloak issuer…');
+    try {
+      const passwordInput = document.getElementById('password');
+      const body = new URLSearchParams({
+        grant_type: 'password',
+        client_id: 'trustrail-local-cli',
+        username: document.getElementById('username').value,
+        password: passwordInput.value
+      });
+      const response = await fetch(`${issuer}/protocol/openid-connect/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body
+      });
+      const token = await readResponse(response);
+      accessToken = token.access_token;
+      passwordInput.value = '';
+      enrollButton.disabled = false;
+      show('Signed in. The API access token stays in this page memory only.');
+    } catch (error) {
+      accessToken = null;
+      enrollButton.disabled = true;
+      show(`Sign-in failed: ${error.message}`);
+    } finally {
+      loginButton.disabled = false;
+    }
+  });
+
+  enrollButton.addEventListener('click', async () => {
+    enrollButton.disabled = true;
+    try {
+      if (!window.PublicKeyCredential || !navigator.credentials?.create) {
+        throw new Error('This browser does not support WebAuthn passkey creation.');
+      }
+      show('Starting a user-verified passkey registration…');
+      const challenge = await apiPost('/auth/webauthn/registration-challenges');
+      const serializedOptions = challenge.options?.publicKey ?? challenge.options;
+      if (!serializedOptions?.challenge || !serializedOptions?.user?.id) {
+        throw new Error('The API returned incomplete passkey creation options.');
+      }
+      const options = { ...serializedOptions };
+      options.challenge = fromBase64Url(options.challenge);
+      options.user = { ...options.user, id: fromBase64Url(options.user.id) };
+      if (options.excludeCredentials) {
+        options.excludeCredentials = options.excludeCredentials.map(item => ({ ...item, id: fromBase64Url(item.id) }));
+      }
+      show('Confirm the passkey creation in your browser or operating system.');
+      const credential = await navigator.credentials.create({ publicKey: options });
+      if (!credential) throw new Error('The authenticator did not return a credential.');
+      await apiPost('/auth/webauthn/credentials', {
+        challengeId: challenge.challengeId,
+        credential: credentialJson(credential)
+      });
+      show(`Passkey enrolled for ${document.getElementById('username').value}. You can now use it for mandate or transaction step-up.`);
+    } catch (error) {
+      if (error.message?.startsWith('401:')) {
+        accessToken = null;
+        enrollButton.disabled = true;
+        show('Your local sign-in expired. Sign in again to continue passkey enrollment.');
+      } else {
+        show(`Passkey enrollment stopped: ${error.message}`);
+      }
+    } finally {
+      if (accessToken) enrollButton.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+spring:
+  application:
+    name: trustrail-api
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/trustrail}
+    username: ${DB_USERNAME:trustrail}
+    password: ${DB_PASSWORD:trustrail_local_only}
+    hikari:
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:10}
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+server:
+  port: ${PORT:8080}
+  error:
+    include-message: never
+
+trustrail:
+  local-helpers:
+    enabled: ${TRUSTRAIL_LOCAL_HELPERS_ENABLED:false}
+  supplier:
+    bank-account-cooling-off-seconds: ${TRUSTRAIL_SUPPLIER_COOLING_OFF_SECONDS:86400}
+  webauthn:
+    rp-id: ${WEBAUTHN_RP_ID:localhost}
+    rp-name: ${WEBAUTHN_RP_NAME:TrustRail}
+    allowed-origins: ${WEBAUTHN_ALLOWED_ORIGINS:http://localhost:8081}
+    require-enrollment-grant: ${TRUSTRAIL_WEBAUTHN_REQUIRE_ENROLLMENT_GRANT:true}
+  authorization:
+    signing-key-pkcs8-base64: ${TRUSTRAIL_AUTHORIZATION_SIGNING_KEY_PKCS8_BASE64:}
+    signing-key-public-x509-base64: ${TRUSTRAIL_AUTHORIZATION_SIGNING_PUBLIC_KEY_X509_BASE64:}
+    signing-key-id: ${TRUSTRAIL_AUTHORIZATION_SIGNING_KEY_ID:local-ephemeral-v1}
+    token-issuer: ${TRUSTRAIL_AUTHORIZATION_TOKEN_ISSUER:trustrail-local}
+  alerts:
+    webhook-url: ${TRUSTRAIL_ALERT_WEBHOOK_URL:}
+    webhook-secret: ${TRUSTRAIL_ALERT_WEBHOOK_SECRET:}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never

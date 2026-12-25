@@ -1,0 +1,27 @@
+server:
+  port: ${GATEWAY_PORT:8090}
+  error:
+    include-message: never
+
+trustrail:
+  gateway:
+    id: ${GATEWAY_ID:trustrail-local-integration}
+    cloud-public-key-x509-base64: ${GATEWAY_CLOUD_PUBLIC_KEY_X509_BASE64:}
+    local-signing-key-pkcs8-base64: ${GATEWAY_LOCAL_SIGNING_KEY_PKCS8_BASE64:}
+    local-signing-key-public-x509-base64: ${GATEWAY_LOCAL_SIGNING_PUBLIC_KEY_X509_BASE64:}
+    local-signing-key-id: ${GATEWAY_LOCAL_SIGNING_KEY_ID:gateway-local-v1}
+    max-single-payment: ${GATEWAY_MAX_SINGLE_PAYMENT:5000.00}
+    daily-ceiling: ${GATEWAY_DAILY_CEILING:25000.00}
+    ceiling-currency: ${GATEWAY_CEILING_CURRENCY:USD}
+    auth-token: ${GATEWAY_AUTH_TOKEN:}
+    max-token-ttl-seconds: ${GATEWAY_MAX_TOKEN_TTL_SECONDS:300}
+    ledger-path: ${GATEWAY_LEDGER_PATH:./data/gateway-ledger.json}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never

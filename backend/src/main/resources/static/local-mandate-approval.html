@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TrustRail Local Mandate Approval</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #18232f; background: #f3f6f8; }
+    body { margin: 0; padding: 40px 18px; }
+    main { max-width: 680px; margin: 0 auto; padding: 28px; background: white; border: 1px solid #d7e0e6; border-radius: 14px; box-shadow: 0 12px 32px #19364c12; }
+    h1 { font-size: 1.55rem; margin: 0 0 8px; }
+    p { color: #526271; }
+    label { display: block; margin: 18px 0 6px; font-weight: 650; }
+    input { box-sizing: border-box; width: 100%; padding: 11px 12px; border: 1px solid #aebcc7; border-radius: 7px; font: inherit; }
+    button { margin: 18px 8px 0 0; border: 0; border-radius: 7px; padding: 11px 16px; font: inherit; font-weight: 650; color: white; background: #155d78; cursor: pointer; }
+    button:disabled { opacity: .48; cursor: default; }
+    dl { display: grid; grid-template-columns: minmax(150px, 1fr) 2fr; gap: 7px 14px; margin: 16px 0 0; }
+    dt { color: #526271; }
+    dd { margin: 0; overflow-wrap: anywhere; font-weight: 600; }
+    .card { margin-top: 20px; padding: 15px; background: #f6f9fa; border: 1px solid #d7e0e6; border-radius: 8px; }
+    .note { margin-top: 22px; padding: 13px 15px; background: #fff8e8; border-left: 3px solid #b47d12; border-radius: 4px; }
+    #status { min-height: 1.5em; margin-top: 18px; color: #164b63; white-space: pre-wrap; }
+    .small { font-size: .9rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Approve a local test mandate</h1>
+  <p>Use the finance approver’s registered passkey to verify the local mandate approval flow.</p>
+
+  <label for="password">Finance approver local password</label>
+  <input id="password" type="password" autocomplete="current-password">
+  <button id="login">Sign in to local Keycloak</button>
+
+  <label for="mandateId">Test mandate ID</label>
+  <input id="mandateId" inputmode="text" autocomplete="off">
+  <button id="load" disabled>Load mandate details</button>
+
+  <section class="card" id="details" aria-live="polite">
+    <strong>Review the mandate before approving.</strong>
+    <dl id="summary"></dl>
+  </section>
+
+  <button id="approve" disabled>Approve this mandate with passkey</button>
+  <div class="note small">This test only activates a bounded local mandate. It does not initiate a payment or contact a bank.</div>
+  <div id="status" role="status" aria-live="polite"></div>
+</main>
+<script>
+(() => {
+  const tenantId = '7e1e20b3-1ae6-4c7b-817e-d55ddb388801';
+  const issuer = 'http://localhost:8082/realms/trustrail-local';
+  const apiBase = `${window.location.origin}/api/v1`;
+  const passwordInput = document.getElementById('password');
+  const mandateInput = document.getElementById('mandateId');
+  const loginButton = document.getElementById('login');
+  const loadButton = document.getElementById('load');
+  const approveButton = document.getElementById('approve');
+  const summary = document.getElementById('summary');
+  const status = document.getElementById('status');
+  let accessToken = null;
+  let loadedMandate = null;
+
+  function show(message) { status.textContent = message; }
+  function clearSummary() {
+    summary.replaceChildren();
+    loadedMandate = null;
+    approveButton.disabled = true;
+  }
+  function renderSummary(mandate) {
+    summary.replaceChildren();
+    const rows = [
+      ['Mandate ID', mandate.id],
+      ['Status', mandate.status],
+      ['Agent ID', mandate.agentId],
+      ['Principal user', mandate.principalUserId],
+      ['Action', mandate.actionType],
+      ['Maximum total', `${mandate.maxAmount} ${mandate.currency}`],
+      ['Maximum per payment', `${mandate.maxPerTransaction} ${mandate.currency}`],
+      ['Human approval above', `${mandate.humanApprovalAbove ?? 'not set'} ${mandate.humanApprovalAbove == null ? '' : mandate.currency}`],
+      ['Allowed supplier IDs', (mandate.allowedSupplierIds ?? []).join(', ')],
+      ['Valid from', mandate.validFrom],
+      ['Expires', mandate.expiresAt]
+    ];
+    for (const [label, value] of rows) {
+      const dt = document.createElement('dt');
+      const dd = document.createElement('dd');
+      dt.textContent = label;
+      dd.textContent = value ?? '';
+      summary.append(dt, dd);
+    }
+    loadedMandate = mandate;
+    approveButton.disabled = mandate.status !== 'PENDING_APPROVAL';
+  }
+  async function readResponse(response) {
+    const body = await response.text();
+    if (!response.ok) throw new Error(`${response.status}: ${body || response.statusText}`);
+    return body ? JSON.parse(body) : null;
+  }
+  async function api(path, method = 'GET', body) {
+    const headers = { 'Authorization': `Bearer ${accessToken}`, 'X-Tenant-ID': tenantId };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const response = await fetch(`${apiBase}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    return readResponse(response);
+  }
+  function fromBase64Url(value) {
+    if (typeof value !== 'string' || !value) throw new Error('The API returned incomplete passkey assertion options.');
+    const base64 = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4);
+    const binary = atob(base64);
+    return Uint8Array.from(binary, character => character.charCodeAt(0)).buffer;
+  }
+  function toBase64Url(value) {
+    const bytes = new Uint8Array(value);
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+  function assertionJson(credential) {
+    return {
+      id: credential.id,
+      rawId: toBase64Url(credential.rawId),
+      type: credential.type,
+      response: {
+        clientDataJSON: toBase64Url(credential.response.clientDataJSON),
+        authenticatorData: toBase64Url(credential.response.authenticatorData),
+        signature: toBase64Url(credential.response.signature),
+        userHandle: credential.response.userHandle ? toBase64Url(credential.response.userHandle) : null
+      },
+      clientExtensionResults: credential.getClientExtensionResults()
+    };
+  }
+  function handleApiError(error, prefix) {
+    if (error.message?.startsWith('401:')) {
+      accessToken = null;
+      loadButton.disabled = true;
+      approveButton.disabled = true;
+      show('Your local sign-in expired. Sign in again to continue.');
+    } else {
+      show(`${prefix}: ${error.message}`);
+    }
+  }
+
+  loginButton.addEventListener('click', async () => {
+    loginButton.disabled = true;
+    show('Signing in to the configured local Keycloak issuer…');
+    try {
+      const body = new URLSearchParams({
+        grant_type: 'password',
+        client_id: 'trustrail-local-cli',
+        username: 'finance-approver',
+        password: passwordInput.value
+      });
+      const response = await fetch(`${issuer}/protocol/openid-connect/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body
+      });
+      const token = await readResponse(response);
+      accessToken = token.access_token;
+      passwordInput.value = '';
+      loadButton.disabled = false;
+      show('Signed in. The API access token stays in this page memory only.');
+    } catch (error) {
+      accessToken = null;
+      loadButton.disabled = true;
+      approveButton.disabled = true;
+      show(`Sign-in failed: ${error.message}`);
+    } finally {
+      loginButton.disabled = false;
+    }
+  });
+
+  loadButton.addEventListener('click', async () => {
+    const mandateId = mandateInput.value.trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(mandateId)) {
+      show('Enter the test mandate UUID.');
+      clearSummary();
+      return;
+    }
+    loadButton.disabled = true;
+    clearSummary();
+    show('Loading mandate details…');
+    try {
+      const mandate = await api(`/mandates/${encodeURIComponent(mandateId)}`);
+      renderSummary(mandate);
+      show(mandate.status === 'PENDING_APPROVAL'
+        ? 'Review the limits above before using the passkey to approve.'
+        : `This mandate is ${mandate.status}; only pending mandates can be approved.`);
+    } catch (error) {
+      handleApiError(error, 'Could not load mandate');
+    } finally {
+      loadButton.disabled = !accessToken;
+    }
+  });
+
+  approveButton.addEventListener('click', async () => {
+    if (!loadedMandate || loadedMandate.status !== 'PENDING_APPROVAL') return;
+    approveButton.disabled = true;
+    try {
+      if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+        throw new Error('This browser does not support WebAuthn passkey verification.');
+      }
+      show('Starting a user-verified approval challenge…');
+      const mandateId = loadedMandate.id;
+      const challenge = await api(`/mandates/${encodeURIComponent(mandateId)}/approval-challenges`, 'POST');
+      const serializedOptions = challenge.options?.publicKey ?? challenge.options;
+      if (!serializedOptions?.challenge) throw new Error('The API returned incomplete passkey assertion options.');
+      const options = { ...serializedOptions, challenge: fromBase64Url(serializedOptions.challenge) };
+      if (options.allowCredentials) {
+        options.allowCredentials = options.allowCredentials.map(item => ({ ...item, id: fromBase64Url(item.id) }));
+      }
+      show('Confirm the mandate approval with your passkey.');
+      const assertion = await navigator.credentials.get({ publicKey: options });
+      if (!assertion) throw new Error('The authenticator did not return an assertion.');
+      const approved = await api(`/mandates/${encodeURIComponent(mandateId)}/approve`, 'POST', {
+        challengeId: challenge.challengeId,
+        assertion: assertionJson(assertion)
+      });
+      renderSummary(approved);
+      show(`Mandate ${approved.id} approved and activated with verified passkey confirmation.`);
+    } catch (error) {
+      handleApiError(error, 'Passkey approval stopped');
+      if (accessToken && loadedMandate?.status === 'PENDING_APPROVAL') approveButton.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+# Full-stack local sandbox compose (Postgres + Keycloak + Cloud API + Customer Gateway + Console)
+# Usage: docker compose -f infra/compose.full.yaml up --build
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: trustrail
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-trustrail_local_only}
+      POSTGRES_DB: trustrail
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trustrail -d trustrail"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.3
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KEYCLOAK_ADMIN: kc-admin
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-kc-local-only}
+    volumes:
+      - ./local/keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "8082:8080"
+
+  api:
+    build: ../backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      keycloak:
+        condition: service_started
+    environment:
+      PORT: 8080
+      DB_URL: jdbc:postgresql://postgres:5432/trustrail
+      DB_USERNAME: trustrail
+      DB_PASSWORD: ${DB_PASSWORD:-trustrail_local_only}
+      OIDC_ISSUER_URI: http://keycloak:8080/realms/trustrail-local
+      OIDC_AUDIENCE: trustrail-api
+      WEBAUTHN_ALLOWED_ORIGINS: http://localhost:8080,http://localhost:5173
+      TRUSTRAIL_LOCAL_HELPERS_ENABLED: "false"
+      TRUSTRAIL_WEBAUTHN_REQUIRE_ENROLLMENT_GRANT: "true"
+      TRUSTRAIL_SUPPLIER_COOLING_OFF_SECONDS: "86400"
+    ports:
+      - "8081:8080"
+
+  gateway:
+    build: ../gateway/customer-enforcement
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GATEWAY_PORT: 8090
+      GATEWAY_ID: trustrail-local-integration
+      GATEWAY_AUTH_TOKEN: ${GATEWAY_AUTH_TOKEN:?Set GATEWAY_AUTH_TOKEN}
+      GATEWAY_CLOUD_PUBLIC_KEY_X509_BASE64: ${GATEWAY_CLOUD_PUBLIC_KEY_X509_BASE64:-}
+      GATEWAY_MAX_SINGLE_PAYMENT: "5000.00"
+      GATEWAY_DAILY_CEILING: "25000.00"
+      GATEWAY_CEILING_CURRENCY: USD
+      trustrail.gateway.ledger-mode: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/trustrail
+      SPRING_DATASOURCE_USERNAME: trustrail
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-trustrail_local_only}
+    ports:
+      - "8090:8090"
+
+  console:
+    build: ../frontend
+    depends_on:
+      - api
+    ports:
+      - "8080:80"

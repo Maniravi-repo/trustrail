@@ -1,0 +1,1172 @@
+openapi: 3.1.0
+info:
+  title: TrustRail Authorization API
+  version: 0.1.0
+  description: Transaction-bound authorization control plane for AI-initiated enterprise actions. Sandbox-first; does not execute payments.
+servers:
+  - url: http://localhost:8080/api/v1
+security:
+  - bearerAuth: []
+paths:
+  /integrations:
+    get:
+      operationId: listIntegrations
+      summary: List registered integration clients in the authenticated tenant
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200':
+          description: Tenant integration clients
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Integration'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: registerIntegration
+      summary: Register a tenant-scoped OIDC client allowed to consume authorization tokens
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/IntegrationCreate'}}}
+      responses:
+        '201': {description: Integration client registered, content: {application/json: {schema: {$ref: '#/components/schemas/Integration'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /agents:
+    get:
+      operationId: listAgents
+      summary: List agents in the authenticated tenant
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200':
+          description: Tenant agents
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Agent'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: registerAgent
+      summary: Register an accountable AI agent
+      parameters: [{$ref: '#/components/parameters/TenantId'}, {$ref: '#/components/parameters/CorrelationId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AgentCreate'}
+      responses:
+        '201':
+          description: Agent registered
+          content: {application/json: {schema: {$ref: '#/components/schemas/Agent'}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /agents/{agentId}/suspend:
+    post:
+      operationId: suspendAgent
+      summary: Suspend an active agent identity
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: agentId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Agent suspended, content: {application/json: {schema: {$ref: '#/components/schemas/Agent'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /agents/{agentId}/revoke:
+    post:
+      operationId: revokeAgent
+      summary: Revoke an agent identity
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: agentId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Agent revoked, content: {application/json: {schema: {$ref: '#/components/schemas/Agent'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /agents/{agentId}/credentials:
+    get:
+      operationId: listAgentCredentials
+      summary: List public signing credential metadata for an agent
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: agentId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Agent credentials metadata
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/AgentCredential'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: registerAgentCredential
+      summary: Register an Ed25519 public key credential for an agent
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: agentId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/AgentCredentialCreate'}}}
+      responses:
+        '201': {description: Agent credential registered, content: {application/json: {schema: {$ref: '#/components/schemas/AgentCredential'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /agents/{agentId}/credentials/rotate:
+    post:
+      operationId: rotateAgentCredential
+      summary: Rotate an agent's active signing key to a new Ed25519 public key
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: agentId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/AgentCredentialCreate'}}}
+      responses:
+        '200': {description: Active key rotated and new credential registered, content: {application/json: {schema: {$ref: '#/components/schemas/AgentCredential'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /suppliers:
+    get:
+      operationId: listSuppliers
+      summary: List suppliers in the authenticated tenant
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200':
+          description: Tenant suppliers
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Supplier'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createSupplier
+      summary: Register supplier
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/SupplierCreate'}}}
+      responses:
+        '201': {description: Supplier created, content: {application/json: {schema: {$ref: '#/components/schemas/Supplier'}}}}
+  /suppliers/{supplierId}/bank-accounts:
+    get:
+      operationId: listSupplierBankAccounts
+      summary: List bank account references for a supplier (fingerprints omitted)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: supplierId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Supplier bank accounts
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BankAccount'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: addSupplierBankAccount
+      summary: Add a bank-account fingerprint (never full account number)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: supplierId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/BankAccountCreate'}}}
+      responses:
+        '201':
+          description: Account reference created; the account fingerprint is not returned
+          content: {application/json: {schema: {$ref: '#/components/schemas/BankAccount'}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /bank-accounts/{bankAccountId}/verify:
+    post:
+      operationId: verifySupplierBankAccount
+      summary: Record an out-of-band finance verification for a supplier bank account
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: bankAccountId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Verified account reference, content: {application/json: {schema: {$ref: '#/components/schemas/BankAccount'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /mandates:
+    get:
+      operationId: listMandates
+      summary: List mandates in the authenticated tenant
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200':
+          description: Tenant mandates
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Mandate'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createMandate
+      summary: Create a draft delegated-authority mandate
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/MandateCreate'}}}
+      responses:
+        '201': {description: Draft mandate created, content: {application/json: {schema: {$ref: '#/components/schemas/Mandate'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /mandates/{mandateId}:
+    get:
+      operationId: getMandate
+      summary: Read mandate terms and approval status in the authenticated tenant
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: mandateId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Mandate terms, content: {application/json: {schema: {$ref: '#/components/schemas/Mandate'}}}}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /mandates/{mandateId}/submit:
+    post:
+      operationId: submitMandate
+      summary: Submit a draft mandate for independent human approval
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: mandateId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Mandate awaiting approval, content: {application/json: {schema: {$ref: '#/components/schemas/Mandate'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /mandates/{mandateId}/approval-challenges:
+    post:
+      operationId: createMandateApprovalChallenge
+      summary: Start a user-verified WebAuthn assertion bound to a pending mandate
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: mandateId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Single-use WebAuthn options and server challenge ID, content: {application/json: {schema: {$ref: '#/components/schemas/WebAuthnChallenge'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /mandates/{mandateId}/approve:
+    post:
+      operationId: approveMandate
+      summary: Approve and sign mandate using authorized human identity
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: mandateId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/HumanApproval'}}}
+      responses:
+        '200': {description: Mandate activated and signed, content: {application/json: {schema: {$ref: '#/components/schemas/Mandate'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /mandates/{mandateId}/revoke:
+    post:
+      operationId: revokeMandate
+      summary: Revoke an active mandate
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: mandateId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Revoked mandate, content: {application/json: {schema: {$ref: '#/components/schemas/Mandate'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /policies:
+    get:
+      operationId: listPolicySets
+      summary: List versioned policy sets in the authenticated tenant (ADMIN, FINANCE, AUDITOR)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200':
+          description: Tenant policy sets
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/PolicySet'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createPolicySet
+      summary: Create a draft versioned policy set (ADMIN, FINANCE)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/PolicySetCreate'}}}
+      responses:
+        '201': {description: Draft policy set created, content: {application/json: {schema: {$ref: '#/components/schemas/PolicySet'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /policies/{policyId}/activate:
+    post:
+      operationId: activatePolicySet
+      summary: Activate a policy set version, archiving any previous active version of the same name (ADMIN, FINANCE)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: policyId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Activated policy set, content: {application/json: {schema: {$ref: '#/components/schemas/PolicySet'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /auth/webauthn/enrollment-grants:
+    post:
+      operationId: issueWebAuthnEnrollmentGrant
+      summary: Issue a single-use passkey enrollment grant for another active tenant user (ADMIN)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/WebAuthnEnrollmentGrantRequest'}}}
+      responses:
+        '201': {description: Single-use enrollment grant created, content: {application/json: {schema: {$ref: '#/components/schemas/WebAuthnEnrollmentGrant'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /auth/webauthn/registration-challenges:
+    post:
+      operationId: startWebAuthnRegistration
+      summary: Start passkey registration for the authenticated tenant user
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200': {description: WebAuthn registration options and single-use challenge ID, content: {application/json: {schema: {$ref: '#/components/schemas/WebAuthnChallenge'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /auth/webauthn/credentials:
+    post:
+      operationId: finishWebAuthnRegistration
+      summary: Verify and store the authenticated user's passkey
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/WebAuthnRegistration'}}}
+      responses:
+        '201': {description: Passkey registered}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /authorization/decisions:
+    post:
+      operationId: evaluateAuthorization
+      summary: Evaluate an exact proposed financial action
+      description: Evaluates deterministically via PolicyEvaluator against the tenant's active policy set. A DENY or REQUIRE_APPROVAL is not executable. ALLOW produces a short-lived, transaction-bound Ed25519 JWT (omitted on idempotent replays if the active signing key has rotated).
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/CorrelationId'}
+        - {$ref: '#/components/parameters/AgentAssertion'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/AuthorizationRequest'}}}
+      responses:
+        '200': {description: Decision, content: {application/json: {schema: {$ref: '#/components/schemas/AuthorizationDecision'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /approvals/pending:
+    get:
+      operationId: listPendingApprovals
+      summary: List pending action approval requests (ADMIN, FINANCE)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        '200':
+          description: Pending approvals
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/ApprovalSummary'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /approvals/{approvalId}:
+    get:
+      operationId: getApproval
+      summary: Read an action approval summary (ADMIN, FINANCE)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: approvalId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Approval summary, content: {application/json: {schema: {$ref: '#/components/schemas/ApprovalSummary'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /approvals/{approvalId}/approve:
+    post:
+      operationId: approveAction
+      summary: Approve the exact transaction after step-up authentication
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: approvalId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/HumanApproval'}}}
+      responses:
+        '200': {description: Final signed approval decision, content: {application/json: {schema: {$ref: '#/components/schemas/AuthorizationDecision'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /approvals/{approvalId}/challenges:
+    post:
+      operationId: createActionApprovalChallenge
+      summary: Start a user-verified passkey assertion bound to an exact action approval or rejection
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: approvalId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ApprovalChallengeRequest'}}}
+      responses:
+        '200': {description: WebAuthn assertion options, content: {application/json: {schema: {$ref: '#/components/schemas/WebAuthnChallenge'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /approvals/{approvalId}/reject:
+    post:
+      operationId: rejectAction
+      summary: Reject the exact transaction after step-up authentication
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: approvalId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/HumanApproval'}}}
+      responses:
+        '200': {description: Denial recorded with a signed receipt, content: {application/json: {schema: {$ref: '#/components/schemas/AuthorizationDecision'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /executions/consume:
+    post:
+      operationId: consumeAuthorization
+      summary: Atomically consume one-time authorization before execution
+      description: Verifies the Ed25519 authorization JWT cryptographically against retained public keys in decision_signing_keys.
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ConsumeRequest'}}}
+      responses:
+        '200': {description: Authorization consumed exactly once, content: {application/json: {schema: {$ref: '#/components/schemas/ConsumeResult'}}}}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /executions/confirm:
+    post:
+      operationId: confirmExecution
+      summary: Record execution result from authenticated downstream integration
+      description: Updates authorization_requests.status to EXECUTED on SUCCEEDED, EXECUTION_FAILED on FAILED (releasing mandate reservation), and leaves CONSUMED on UNKNOWN.
+      parameters: [{$ref: '#/components/parameters/TenantId'}, {$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionConfirmation'}}}
+      responses:
+        '201': {description: Execution evidence recorded, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionReceipt'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /executions/{decisionId}/resolve:
+    post:
+      operationId: resolveUnknownExecution
+      summary: Dual-control manual resolution for a CONSUMED execution in UNKNOWN state (ADMIN, FINANCE)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: decisionId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionResolutionRequest'}}}
+      responses:
+        '200': {description: Execution manually resolved, content: {application/json: {schema: {$ref: '#/components/schemas/ExecutionResolutionResponse'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /reconciliation/bank-feed:
+    post:
+      operationId: ingestBankFeed
+      summary: Ingest an independent bank statement batch for reconciliation and rail-freeze enforcement (ADMIN, FINANCE)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/BankFeedBatchRequest'}}}
+      responses:
+        '200': {description: Reconciliation batch processed, content: {application/json: {schema: {$ref: '#/components/schemas/ReconciliationBatchResponse'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /reconciliation/status:
+    get:
+      operationId: getReconciliationStatus
+      summary: List reconciliation feed health and recent reconciliation events (ADMIN, FINANCE, AUDITOR)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+      responses:
+        '200': {description: Reconciliation feeds and events, content: {application/json: {schema: {$ref: '#/components/schemas/ReconciliationStatusResponse'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /security/freeze:
+    post:
+      operationId: emergencyFreeze
+      summary: Trigger an emergency lockdown freezing a tenant, agent, mandate, supplier, or integration (ADMIN)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/EmergencyFreezeRequest'}}}
+      responses:
+        '200': {description: Target frozen and revocation epoch incremented, content: {application/json: {schema: {$ref: '#/components/schemas/EmergencyFreezeResponse'}}}}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /receipts/{receiptId}:
+    get:
+      operationId: getReceipt
+      summary: Retrieve signed decision receipt
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: receiptId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Receipt, content: {application/json: {schema: {$ref: '#/components/schemas/Receipt'}}}}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /receipts/verify:
+    post:
+      operationId: verifyReceipt
+      summary: Verify a stored decision receipt signature and payload binding
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ReceiptVerifyRequest'}}}
+      responses:
+        '200': {description: Verification result, content: {application/json: {schema: {$ref: '#/components/schemas/ReceiptVerification'}}}}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /receipts/keys/{keyId}:
+    get:
+      operationId: getReceiptSigningKey
+      summary: Retrieve a registered Ed25519 public key for signature verification (ADMIN, FINANCE, AUDITOR, or integration client)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: keyId, in: path, required: true, schema: {type: string, maxLength: 150}}
+      responses:
+        '200': {description: Public signing key, content: {application/json: {schema: {$ref: '#/components/schemas/ReceiptSigningKey'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /audit/events:
+    get:
+      operationId: listAuditEvents
+      summary: Query tenant hash-chained audit events ordered monotonically by chainSeq (ADMIN, FINANCE, AUDITOR)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: resourceType, in: query, required: false, schema: {type: string}}
+        - {name: resourceId, in: query, required: false, schema: {type: string, format: uuid}}
+        - {name: eventType, in: query, required: false, schema: {type: string}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+      responses:
+        '200':
+          description: Hash-chained audit events
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/AuditEvent'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /security/incidents:
+    get:
+      operationId: listSecurityIncidents
+      summary: List security incidents (ADMIN, FINANCE, AUDITOR)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+      responses:
+        '200': {description: Security incidents, content: {application/json: {schema: {type: array, items: {type: object, additionalProperties: true}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /security/alerts:
+    get:
+      operationId: listSecurityAlerts
+      summary: List security alerts (ADMIN, FINANCE, AUDITOR)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+      responses:
+        '200': {description: Security alerts, content: {application/json: {schema: {type: array, items: {type: object, additionalProperties: true}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /security/incidents/{incidentId}/resolve:
+    post:
+      operationId: resolveSecurityIncident
+      summary: Resolve an open security incident (ADMIN)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: incidentId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: false
+        content: {application/json: {schema: {type: object, properties: {note: {type: string}}}}}
+      responses:
+        '200': {description: Incident resolved, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /gateways:
+    get:
+      operationId: listGateways
+      summary: List registered customer enforcement gateway instances (ADMIN, FINANCE, AUDITOR)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200': {description: Gateway instances, content: {application/json: {schema: {type: array, items: {type: object, additionalProperties: true}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: registerGateway
+      summary: Register a customer enforcement gateway instance (ADMIN)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gatewayId, name]
+              properties:
+                gatewayId: {type: string, maxLength: 150}
+                name: {type: string, maxLength: 200}
+                endpointUrl: {type: string, maxLength: 500}
+      responses:
+        '201': {description: Gateway registered, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /gateways/{gatewayRowId}/disable:
+    post:
+      operationId: disableGateway
+      summary: Disable a registered customer enforcement gateway instance (ADMIN)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: gatewayRowId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Gateway disabled, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /obligations:
+    get:
+      operationId: listObligations
+      summary: List normalized business obligations (ADMIN, FINANCE, AUDITOR)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200': {description: Business obligations, content: {application/json: {schema: {type: array, items: {type: object, additionalProperties: true}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createObligation
+      summary: Create a normalized business obligation (ADMIN, FINANCE)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [supplierId, invoiceReference, originalAmount, currency]
+              properties:
+                supplierId: {type: string, format: uuid}
+                invoiceReference: {type: string, maxLength: 150}
+                billingPeriod: {type: string, maxLength: 40}
+                milestoneKey: {type: string, maxLength: 60}
+                originalAmount: {type: number, exclusiveMinimum: 0}
+                currency: {type: string, pattern: '^[A-Z]{3}$'}
+      responses:
+        '201': {description: Obligation created, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /audit/checkpoints:
+    post:
+      operationId: createAuditCheckpoint
+      summary: Create an Ed25519-signed checkpoint over the latest audit chain entry (ADMIN, FINANCE, AUDITOR)
+      parameters: [{$ref: '#/components/parameters/TenantId'}]
+      responses:
+        '200': {description: Signed checkpoint, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+    get:
+      operationId: listAuditCheckpoints
+      summary: List signed audit chain checkpoints (ADMIN, FINANCE, AUDITOR)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+      responses:
+        '200': {description: Signed checkpoints, content: {application/json: {schema: {type: array, items: {type: object, additionalProperties: true}}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}
+  parameters:
+    TenantId: {name: X-Tenant-ID, in: header, required: true, schema: {type: string, format: uuid}, description: Must match tenant derived from authenticated principal.}
+    CorrelationId: {name: X-Correlation-ID, in: header, required: false, schema: {type: string}}
+    IdempotencyKey: {name: Idempotency-Key, in: header, required: true, schema: {type: string, minLength: 8, maxLength: 150}}
+    AgentAssertion: {name: X-Agent-Assertion, in: header, required: false, schema: {type: string}, description: Optional PRIVATE_KEY_JWT Ed25519 compact JWT signed by an active agent_credentials key for the requesting agentId.}
+  responses:
+    Unauthorized: {description: Authentication failed}
+    Forbidden: {description: Authenticated caller lacks permission}
+    NotFound: {description: Resource not found in caller tenant}
+    Conflict: {description: Idempotency or state conflict, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+    ValidationError: {description: Invalid or unacceptable action, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+  schemas:
+    AgentCreate:
+      type: object
+      required: [agentKey, name, ownerUserId, environment]
+      properties:
+        agentKey: {type: string, maxLength: 100, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$'}
+        name: {type: string, maxLength: 200}
+        ownerUserId: {type: string, format: uuid}
+        framework: {type: string, maxLength: 80}
+        environment: {type: string, enum: [DEV, STAGING, PROD]}
+    Agent:
+      allOf:
+        - {$ref: '#/components/schemas/AgentCreate'}
+        - type: object
+          properties:
+            id: {type: string, format: uuid}
+            status: {type: string, enum: [ACTIVE, SUSPENDED, REVOKED]}
+            createdAt: {type: string, format: date-time}
+            revokedAt: {type: string, format: date-time, nullable: true}
+    SupplierCreate:
+      type: object
+      required: [supplierKey, name, countryCode]
+      properties:
+        supplierKey: {type: string, maxLength: 100}
+        name: {type: string, maxLength: 200}
+        countryCode: {type: string, pattern: '^[A-Z]{2}$'}
+    Supplier:
+      allOf:
+        - {$ref: '#/components/schemas/SupplierCreate'}
+        - type: object
+          required: [id, status, createdAt]
+          properties:
+            id: {type: string, format: uuid}
+            status: {type: string, enum: [ACTIVE, BLOCKED]}
+            createdAt: {type: string, format: date-time}
+    BankAccountCreate:
+      type: object
+      required: [accountFingerprint, bankCountry, currency]
+      properties:
+        accountFingerprint: {type: string, minLength: 32, maxLength: 128, description: Keyed HMAC fingerprint produced by trusted onboarding service.}
+        maskedAccount: {type: string, maxLength: 40}
+        bankCountry: {type: string, pattern: '^[A-Z]{2}$'}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        evidenceReference: {type: string, maxLength: 500}
+    BankAccount:
+      type: object
+      required: [id, supplierId, bankCountry, currency, verificationStatus, status, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        supplierId: {type: string, format: uuid}
+        maskedAccount: {type: string, nullable: true}
+        bankCountry: {type: string, pattern: '^[A-Z]{2}$'}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        verificationStatus: {type: string, enum: [PENDING, VERIFIED, REJECTED]}
+        verifiedBy: {type: string, format: uuid, nullable: true}
+        verifiedAt: {type: string, format: date-time, nullable: true}
+        status: {type: string, enum: [ACTIVE, REVOKED]}
+        createdAt: {type: string, format: date-time}
+    MandateCreate:
+      type: object
+      required: [agentId, actionType, currency, maxAmount, maxPerTransaction, allowedSupplierIds, validFrom, expiresAt]
+      properties:
+        agentId: {type: string, format: uuid}
+        actionType: {type: string, enum: [INVOICE_PAYMENT]}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        maxAmount: {type: number, exclusiveMinimum: 0}
+        maxPerTransaction: {type: number, exclusiveMinimum: 0}
+        allowedSupplierIds: {type: array, items: {type: string, format: uuid}, minItems: 1}
+        humanApprovalAbove: {type: number, minimum: 0}
+        validFrom: {type: string, format: date-time}
+        expiresAt: {type: string, format: date-time}
+    Mandate:
+      type: object
+      required: [id, mandateKey, agentId, principalUserId, actionType, status, maxAmount, maxPerTransaction, currency, allowedSupplierIds, validFrom, expiresAt, createdBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        mandateKey: {type: string}
+        agentId: {type: string, format: uuid}
+        principalUserId: {type: string, format: uuid}
+        actionType: {type: string, enum: [INVOICE_PAYMENT]}
+        status: {type: string, enum: [DRAFT, PENDING_APPROVAL, ACTIVE, REVOKED, EXPIRED]}
+        maxAmount: {type: number, exclusiveMinimum: 0}
+        maxPerTransaction: {type: number, exclusiveMinimum: 0}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        allowedSupplierIds: {type: array, items: {type: string, format: uuid}}
+        humanApprovalAbove: {type: number, minimum: 0, nullable: true}
+        validFrom: {type: string, format: date-time}
+        expiresAt: {type: string, format: date-time}
+        createdBy: {type: string, format: uuid}
+        approvedBy: {type: string, format: uuid, nullable: true}
+        createdAt: {type: string, format: date-time}
+        signingKeyId: {type: string, nullable: true}
+    WebAuthnChallenge:
+      type: object
+      required: [challengeId, options]
+      properties:
+        challengeId: {type: string, format: uuid, description: Server-side single-use challenge record ID.}
+        options: {type: object, description: WebAuthn PublicKeyCredential options to pass to navigator.credentials.}
+    WebAuthnEnrollmentGrantRequest:
+      type: object
+      required: [userId]
+      properties:
+        userId: {type: string, format: uuid}
+    WebAuthnEnrollmentGrant:
+      type: object
+      required: [grantId, userId, enrollmentToken, expiresAt]
+      properties:
+        grantId: {type: string, format: uuid}
+        userId: {type: string, format: uuid}
+        enrollmentToken: {type: string, description: Single-use plaintext token returned once; only SHA-256 hash is stored.}
+        expiresAt: {type: string, format: date-time}
+    WebAuthnRegistration:
+      type: object
+      required: [challengeId, credential]
+      properties:
+        challengeId: {type: string, format: uuid}
+        credential: {type: object, description: JSON-encoded PublicKeyCredential returned by navigator.credentials.create.}
+        enrollmentGrantToken: {type: string, nullable: true, description: Admin-issued single-use enrollment grant token (required when grant policy is enabled or user already has a passkey).}
+    AuthorizationRequest:
+      type: object
+      required: [agentId, mandateId, integrationId, action]
+      properties:
+        agentId: {type: string, format: uuid}
+        mandateId: {type: string, format: uuid}
+        integrationId: {type: string, maxLength: 150, description: Registered OIDC client ID that is the token audience.}
+        action:
+          type: object
+          required: [type, supplierId, bankAccountId, invoiceReference, amount, currency]
+          properties:
+            type: {type: string, enum: [INVOICE_PAYMENT]}
+            supplierId: {type: string, format: uuid}
+            bankAccountId: {type: string, format: uuid}
+            invoiceReference: {type: string, maxLength: 150}
+            amount: {type: number, exclusiveMinimum: 0}
+            currency: {type: string, pattern: '^[A-Z]{3}$'}
+            businessReference: {type: string, maxLength: 150}
+            rail: {type: string, maxLength: 40, nullable: true, description: Optional payment rail (defaults to BANK_TRANSFER).}
+            valueDate: {type: string, maxLength: 20, nullable: true, description: Optional requested value date.}
+            feeBearer: {type: string, maxLength: 10, nullable: true, description: Optional fee bearer code (defaults to SHA).}
+        context: {type: object, maxProperties: 30, additionalProperties: {type: string, maxLength: 500}, description: Bounded string context included in the transaction hash.}
+    AuthorizationDecision:
+      type: object
+      required: [decisionId, decision, reasonCodes, transactionHash, expiresAt, receipt, issuedAt]
+      properties:
+        decisionId: {type: string, format: uuid}
+        decision: {type: string, enum: [ALLOW, DENY, REQUIRE_APPROVAL]}
+        reasonCodes: {type: array, items: {type: string}}
+        transactionHash: {type: string, pattern: '^sha256:'}
+        approvalRequestId: {type: string, format: uuid}
+        authorizationToken: {type: string, nullable: true, description: Short-lived Ed25519 JWT for ALLOW decisions; omitted on idempotent replays if the active signing key has rotated.}
+        expiresAt: {type: string, format: date-time}
+        receipt: {$ref: '#/components/schemas/Receipt'}
+        issuedAt: {type: string, format: date-time}
+    HumanApproval:
+      type: object
+      required: [challengeId, assertion]
+      properties:
+        challengeId: {type: string, format: uuid}
+        assertion: {type: object, description: PublicKeyCredential returned by navigator.credentials.get; server verifies challenge, origin, RP ID, signature, and user verification.}
+    ConsumeRequest:
+      type: object
+      required: [authorizationToken, transactionHash, integrationId]
+      properties:
+        authorizationToken: {type: string, nullable: true, description: Short-lived Ed25519 JWT for ALLOW decisions; omitted on idempotent replays if the active signing key has rotated.}
+        transactionHash: {type: string}
+        integrationId: {type: string, maxLength: 150}
+    ConsumeResult:
+      type: object
+      required: [decisionId, transactionHash, consumedAt]
+      properties:
+        decisionId: {type: string, format: uuid}
+        transactionHash: {type: string, pattern: '^sha256:'}
+        consumedAt: {type: string, format: date-time}
+    ApprovalChallengeRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision: {type: string, enum: [APPROVE, REJECT]}
+    IntegrationCreate:
+      type: object
+      required: [clientId, name]
+      properties:
+        clientId: {type: string, maxLength: 150}
+        name: {type: string, maxLength: 150}
+    Integration:
+      type: object
+      required: [id, clientId, name, status, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        clientId: {type: string}
+        name: {type: string}
+        status: {type: string, enum: [ACTIVE, SUSPENDED]}
+        createdAt: {type: string, format: date-time}
+    ExecutionConfirmation:
+      type: object
+      required: [decisionId, executionReference, executionStatus]
+      properties:
+        decisionId: {type: string, format: uuid}
+        executionReference: {type: string, maxLength: 150}
+        executionStatus: {type: string, enum: [SUCCEEDED, FAILED, UNKNOWN]}
+        evidence: {type: object, additionalProperties: true}
+    ExecutionReceipt:
+      type: object
+      required: [executionReceiptId, decisionId, executionReference, executionStatus, evidence, receivedAt]
+      properties:
+        executionReceiptId: {type: string, format: uuid}
+        decisionId: {type: string, format: uuid}
+        executionReference: {type: string}
+        executionStatus: {type: string, enum: [SUCCEEDED, FAILED, UNKNOWN]}
+        evidence: {type: object, additionalProperties: true}
+        receivedAt: {type: string, format: date-time}
+    Receipt:
+      type: object
+      required: [receiptId, payload, signature, keyId]
+      properties:
+        receiptId: {type: string, format: uuid}
+        payload: {type: object, additionalProperties: true}
+        signature: {type: string}
+        keyId: {type: string}
+    ReceiptVerifyRequest:
+      type: object
+      required: [receiptId]
+      properties:
+        receiptId: {type: string, format: uuid}
+    ReceiptVerification:
+      type: object
+      required: [receiptId, verified, keyId, message]
+      properties:
+        receiptId: {type: string, format: uuid}
+        verified: {type: boolean}
+        keyId: {type: string}
+        message: {type: string}
+    ReceiptSigningKey:
+      type: object
+      required: [keyId, algorithm, publicKeyX509Base64, createdAt]
+      properties:
+        keyId: {type: string}
+        algorithm: {type: string, enum: [Ed25519]}
+        publicKeyX509Base64: {type: string}
+        createdAt: {type: string, format: date-time}
+        retiredAt: {type: string, format: date-time, nullable: true}
+    AgentCredentialCreate:
+      type: object
+      required: [credentialType, keyId, publicKeyX509Base64]
+      properties:
+        credentialType: {type: string, enum: [PRIVATE_KEY_JWT, MTLS]}
+        keyId: {type: string, maxLength: 150}
+        publicKeyX509Base64: {type: string, maxLength: 2048, description: Base64-encoded Ed25519 X.509 SubjectPublicKeyInfo public key.}
+        expiresAt: {type: string, format: date-time, nullable: true}
+    AgentCredential:
+      type: object
+      required: [id, agentId, credentialType, keyId, status, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        agentId: {type: string, format: uuid}
+        credentialType: {type: string, enum: [PRIVATE_KEY_JWT, MTLS]}
+        keyId: {type: string}
+        status: {type: string, enum: [ACTIVE, ROTATED, REVOKED]}
+        expiresAt: {type: string, format: date-time, nullable: true}
+        createdAt: {type: string, format: date-time}
+    PolicySetCreate:
+      type: object
+      required: [name, rules]
+      properties:
+        name: {type: string, maxLength: 150, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$'}
+        rules: {type: object, additionalProperties: true, description: "Deterministic policy rules (e.g. humanApprovalAbove, maxPerTransaction)."}
+    PolicySet:
+      type: object
+      required: [id, name, version, status, rules, createdBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        version: {type: integer, minimum: 1}
+        status: {type: string, enum: [DRAFT, ACTIVE, ARCHIVED]}
+        rules: {type: object, additionalProperties: true}
+        createdBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+    ApprovalSummary:
+      type: object
+      required: [id, authorizationRequestId, status, requestedBy, agentId, mandateId, integrationId, supplierId, supplierName, bankAccountId, invoiceReference, actionType, amount, currency, decision, transactionHash, expiresAt]
+      properties:
+        id: {type: string, format: uuid}
+        authorizationRequestId: {type: string, format: uuid}
+        status: {type: string, enum: [PENDING, APPROVED, REJECTED, EXPIRED]}
+        requestedBy: {type: string, format: uuid}
+        agentId: {type: string, format: uuid}
+        mandateId: {type: string, format: uuid}
+        integrationId: {type: string}
+        supplierId: {type: string, format: uuid}
+        supplierName: {type: string}
+        bankAccountId: {type: string, format: uuid}
+        maskedAccount: {type: string, nullable: true}
+        invoiceReference: {type: string}
+        actionType: {type: string}
+        amount: {type: number}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        decision: {type: string}
+        transactionHash: {type: string, pattern: '^sha256:'}
+        expiresAt: {type: string, format: date-time}
+    AuditEvent:
+      type: object
+      required: [id, chainSeq, actorType, eventType, resourceType, resourceId, eventPayload, eventHash, occurredAt]
+      properties:
+        id: {type: string, format: uuid}
+        chainSeq: {type: integer, format: int64}
+        actorType: {type: string, enum: [USER, AGENT, SYSTEM, INTEGRATION]}
+        actorId: {type: string, format: uuid, nullable: true}
+        eventType: {type: string}
+        resourceType: {type: string}
+        resourceId: {type: string, format: uuid}
+        eventPayload: {type: object, additionalProperties: true}
+        previousEventHash: {type: string, nullable: true}
+        eventHash: {type: string}
+        occurredAt: {type: string, format: date-time}
+    ExecutionResolutionRequest:
+      type: object
+      required: [resolution, bankEvidenceRef, secondApproverId]
+      properties:
+        resolution: {type: string, enum: [CONFIRMED_SUCCEEDED, CONFIRMED_FAILED]}
+        bankEvidenceRef: {type: string, maxLength: 250}
+        secondApproverId: {type: string, format: uuid}
+    ExecutionResolutionResponse:
+      type: object
+      required: [decisionId, requestStatus, executionStatus, bankEvidenceRef, resolvedAt]
+      properties:
+        decisionId: {type: string, format: uuid}
+        requestStatus: {type: string, enum: [EXECUTED, EXECUTION_FAILED]}
+        executionStatus: {type: string, enum: [SUCCEEDED, FAILED]}
+        bankEvidenceRef: {type: string}
+        resolvedAt: {type: string, format: date-time}
+    BankFeedEntry:
+      type: object
+      required: [bankTxRef, direction, amount, currency, occurredAt]
+      properties:
+        bankTxRef: {type: string, maxLength: 150}
+        executionReference: {type: string, maxLength: 150, nullable: true}
+        direction: {type: string, enum: [DEBIT, CREDIT]}
+        amount: {type: number, exclusiveMinimum: 0}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        beneficiaryFingerprint: {type: string, maxLength: 128, nullable: true}
+        occurredAt: {type: string, format: date-time}
+    BankFeedBatchRequest:
+      type: object
+      required: [rail, currency, cursor, openingBalance, closingBalance, entries]
+      properties:
+        rail: {type: string, maxLength: 40}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        cursor: {type: string, maxLength: 150}
+        expectedPreviousCursor: {type: string, nullable: true}
+        openingBalance: {type: number}
+        closingBalance: {type: number}
+        entries:
+          type: array
+          items: {$ref: '#/components/schemas/BankFeedEntry'}
+    ReconciliationEventSummary:
+      type: object
+      required: [id, bankTxRef, classification, detail]
+      properties:
+        id: {type: string, format: uuid}
+        bankTxRef: {type: string}
+        classification: {type: string, enum: [MATCHED, UNMATCHED, MISMATCHED]}
+        matchedDecisionId: {type: string, format: uuid, nullable: true}
+        detail: {type: string}
+    ReconciliationBatchResponse:
+      type: object
+      required: [rail, feedHealth, cursor, balanceReconciled, matchedCount, unmatchedCount, mismatchedCount, events]
+      properties:
+        rail: {type: string}
+        feedHealth: {type: string, enum: [HEALTHY, DELAYED, DEGRADED, FAILED]}
+        cursor: {type: string}
+        balanceReconciled: {type: boolean}
+        matchedCount: {type: integer}
+        unmatchedCount: {type: integer}
+        mismatchedCount: {type: integer}
+        events:
+          type: array
+          items: {$ref: '#/components/schemas/ReconciliationEventSummary'}
+    ReconciliationFeedSummary:
+      type: object
+      required: [rail, currency, feedHealth]
+      properties:
+        rail: {type: string}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        lastCursor: {type: string, nullable: true}
+        lastClosingBalance: {type: number, nullable: true}
+        feedHealth: {type: string, enum: [HEALTHY, DELAYED, DEGRADED, FAILED]}
+        lastFetchedAt: {type: string, format: date-time, nullable: true}
+    ReconciliationStatusResponse:
+      type: object
+      required: [feeds, events]
+      properties:
+        feeds:
+          type: array
+          items: {$ref: '#/components/schemas/ReconciliationFeedSummary'}
+        events:
+          type: array
+          items: {$ref: '#/components/schemas/ReconciliationEventSummary'}
+    EmergencyFreezeRequest:
+      type: object
+      required: [targetType, reason]
+      properties:
+        targetType: {type: string, enum: [TENANT, AGENT, MANDATE, SUPPLIER, INTEGRATION]}
+        targetId: {type: string, format: uuid, nullable: true}
+        integrationClientId: {type: string, nullable: true}
+        reason: {type: string, maxLength: 500}
+    EmergencyFreezeResponse:
+      type: object
+      required: [targetType, targetReference, newTenantRevocationEpoch, affectedRecords, reason, frozenAt]
+      properties:
+        targetType: {type: string, enum: [TENANT, AGENT, MANDATE, SUPPLIER, INTEGRATION]}
+        targetReference: {type: string}
+        newTenantRevocationEpoch: {type: integer, format: int64}
+        affectedRecords: {type: integer}
+        reason: {type: string}
+        frozenAt: {type: string, format: date-time}
+    Error:
+      type: object
+      required: [code, message, correlationId]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        correlationId: {type: string}
+        timestamp: {type: string, format: date-time}

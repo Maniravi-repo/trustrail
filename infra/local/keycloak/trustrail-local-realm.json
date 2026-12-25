@@ -1,0 +1,206 @@
+{
+  "realm": "trustrail-local",
+  "enabled": true,
+  "userProfile": {
+    "attributes": [
+      {
+        "name": "username",
+        "displayName": "${username}",
+        "validations": {
+          "length": {"min": 3, "max": 255},
+          "username-prohibited-characters": {},
+          "up-username-not-idn-homograph": {}
+        },
+        "permissions": {"view": ["admin", "user"], "edit": ["admin", "user"]},
+        "multivalued": false
+      },
+      {
+        "name": "email",
+        "displayName": "${email}",
+        "validations": {"email": {}, "length": {"max": 255}},
+        "required": {"roles": ["user"]},
+        "permissions": {"view": ["admin", "user"], "edit": ["admin", "user"]},
+        "multivalued": false
+      },
+      {
+        "name": "firstName",
+        "displayName": "${firstName}",
+        "validations": {"length": {"max": 255}, "person-name-prohibited-characters": {}},
+        "required": {"roles": ["user"]},
+        "permissions": {"view": ["admin", "user"], "edit": ["admin", "user"]},
+        "multivalued": false
+      },
+      {
+        "name": "lastName",
+        "displayName": "${lastName}",
+        "validations": {"length": {"max": 255}, "person-name-prohibited-characters": {}},
+        "required": {"roles": ["user"]},
+        "permissions": {"view": ["admin", "user"], "edit": ["admin", "user"]},
+        "multivalued": false
+      },
+      {
+        "name": "tenant_id",
+        "displayName": "Tenant ID",
+        "validations": {"length": {"min": 36, "max": 36}},
+        "permissions": {"view": ["admin"], "edit": ["admin"]},
+        "multivalued": false,
+        "group": "user-metadata"
+      }
+    ],
+    "groups": [
+      {
+        "name": "user-metadata",
+        "displayHeader": "User metadata",
+        "displayDescription": "Attributes, which refer to user metadata"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "trustrail-api",
+      "name": "TrustRail API",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "bearerOnly": true,
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false
+    },
+    {
+      "clientId": "trustrail-local-cli",
+      "name": "TrustRail Local CLI",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "webOrigins": ["http://localhost:8081", "http://localhost:5173"],
+      "directAccessGrantsEnabled": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "trustrail-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "trustrail-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "tenant-id-claim",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "tenant_id",
+            "claim.name": "tenant_id",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "trustrail-local-integration",
+      "name": "TrustRail Local Integration Service",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "TrustRail-Integration-Local-Only-2026!",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "trustrail-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "trustrail-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "tenant-id-claim",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "tenant_id",
+            "claim.value": "7e1e20b3-1ae6-4c7b-817e-d55ddb388801",
+            "jsonType.label": "String",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "integration-id-claim",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "integration_id",
+            "claim.value": "trustrail-local-integration",
+            "jsonType.label": "String",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "id": "9f558318-7569-4942-bd59-ab7fa23a4f5b",
+      "username": "local-admin",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Local",
+      "lastName": "Admin",
+      "email": "local-admin@example.invalid",
+      "attributes": {
+        "tenant_id": ["7e1e20b3-1ae6-4c7b-817e-d55ddb388801"]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "TrustRail-Local-Only-2026!",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "5f73c61f-f26f-4ef5-972f-ce0323db58d1",
+      "username": "finance-approver",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Finance",
+      "lastName": "Approver",
+      "email": "finance-approver@example.invalid",
+      "attributes": {
+        "tenant_id": ["7e1e20b3-1ae6-4c7b-817e-d55ddb388801"]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "TrustRail-Local-Only-2026!",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

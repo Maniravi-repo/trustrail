@@ -1,0 +1,23 @@
+# Build outputs
+**/target/
+**/dist/
+**/node_modules/
+*.class
+*.jar
+
+# Local runtime & secrets
+**/data/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+
+# Logs & OS/IDE metadata
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
