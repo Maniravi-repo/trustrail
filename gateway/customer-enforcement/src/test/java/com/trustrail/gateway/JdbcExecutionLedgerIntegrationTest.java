@@ -77,9 +77,10 @@ class JdbcExecutionLedgerIntegrationTest {
             List<Future<Void>> futures = pool.invokeAll(java.util.stream.IntStream.range(0, 10)
                     .mapToObj(i -> (Callable<Void>) () -> {
                         JdbcExecutionLedger node = (i % 2 == 0) ? nodeA : nodeB;
+                        // Even with invented per-request tenant IDs, the global daily ceiling must hold.
                         GatewayModels.LedgerEntry entry = new GatewayModels.LedgerEntry(
-                                UUID.randomUUID().toString(), "tenant-ha", "mnd-ha", "sha256:tx-" + i,
-                                new BigDecimal("4000.00"), "USD", "REF-" + i, "CONSUMED",
+                                UUID.randomUUID().toString(), "tenant-ha-" + i, "mnd-ha", "sha256:tx-" + i,
+                                new BigDecimal("4000.00"), "USD", "REF-" + i, "EXECUTING",
                                 "sig-" + i, "gw-key-1", now, now);
                         try {
                             boolean reserved = Boolean.TRUE.equals(tx.execute(s ->

@@ -1,8 +1,11 @@
 package com.trustrail.gateway;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -19,31 +22,57 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * Single-writer durable one-time execution ledger with epoch floors and
- * atomic daily-ceiling reservation. Swap this file-backed implementation for
- * JdbcExecutionLedger (trustrail.gateway.ledger-mode=postgres) in multi-node HA.
+ * Single-writer durable one-time execution ledger with epoch floors, exclusive
+ * OS file locking, fail-closed missing-file protection, and global daily
+ * ceiling enforcement across all entries for a currency.
  */
 @Component
 @ConditionalOnProperty(name = "trustrail.gateway.ledger-mode", havingValue = "file", matchIfMissing = true)
-public class DurableExecutionLedger implements ExecutionLedger {
+public class DurableExecutionLedger implements ExecutionLedger, Closeable {
 
     private final Path ledgerPath;
+    private final boolean allowNewFile;
     private final ObjectMapper objectMapper;
+    private final FileChannel lockChannel;
+    private final FileLock fileLock;
     private final Map<String, GatewayModels.LedgerEntry> entries = new ConcurrentHashMap<>();
     private final Map<String, Long> tenantEpochFloors = new ConcurrentHashMap<>();
     private final Map<String, Long> mandateEpochFloors = new ConcurrentHashMap<>();
 
+    @Autowired
     public DurableExecutionLedger(
-            @Value("${trustrail.gateway.ledger-path:./data/gateway-ledger.json}") String ledgerPath) {
+            @Value("${trustrail.gateway.ledger-path:./data/gateway-ledger.json}") String ledgerPath,
+            @Value("${trustrail.gateway.allow-ephemeral-file-ledger:false}") boolean allowNewFile) {
         this.ledgerPath = Path.of(ledgerPath);
+        this.allowNewFile = allowNewFile;
         this.objectMapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        try {
+            Path parent = this.ledgerPath.toAbsolutePath().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Path lockPath = Path.of(this.ledgerPath.toAbsolutePath() + ".lock");
+            this.lockChannel = FileChannel.open(
+                    lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            FileLock acquired = this.lockChannel.tryLock();
+            if (acquired == null) {
+                this.lockChannel.close();
+                throw new IllegalStateException("Gateway ledger file is already locked by another process: " + lockPath);
+            }
+            this.fileLock = acquired;
+        } catch (OverlappingFileLockException exception) {
+            throw new IllegalStateException("Gateway ledger file is already locked in this JVM: " + ledgerPath, exception);
+        } catch (IOException exception) {
+            throw new IllegalStateException("Failed to acquire exclusive gateway ledger lock", exception);
+        }
         load();
     }
 
@@ -53,11 +82,11 @@ public class DurableExecutionLedger implements ExecutionLedger {
             return false;
         }
         Instant windowStart = now.minus(24, ChronoUnit.HOURS);
+        // Global daily ceiling across ALL entries for this currency (never partitioned by token tenant_id).
+        // Reservations are held regardless of self-reported FAILED status until independently reconciled.
         BigDecimal reservedLast24h = entries.values().stream()
-                .filter(e -> e.tenantId().equals(candidate.tenantId()))
                 .filter(e -> e.currency().equals(candidate.currency()))
                 .filter(e -> e.consumedAt().isAfter(windowStart))
-                .filter(e -> !"FAILED".equals(e.status()))
                 .map(GatewayModels.LedgerEntry::amount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         if (reservedLast24h.add(candidate.amount()).compareTo(dailyCeiling) > 0) {
@@ -125,8 +154,29 @@ public class DurableExecutionLedger implements ExecutionLedger {
         return entries.values();
     }
 
+    @Override
+    public void close() throws IOException {
+        try {
+            if (fileLock != null && fileLock.isValid()) {
+                fileLock.release();
+            }
+        } finally {
+            if (lockChannel != null && lockChannel.isOpen()) {
+                lockChannel.close();
+            }
+        }
+    }
+
     private void load() {
         if (!Files.exists(ledgerPath)) {
+            if (!allowNewFile) {
+                releaseSilently();
+                throw new IllegalStateException(
+                        "Gateway ledger file is missing (" + ledgerPath
+                                + "). Failing closed to prevent replay/epoch reset. "
+                                + "Set trustrail.gateway.allow-ephemeral-file-ledger=true only for initial local dev.");
+            }
+            persistSnapshot(entries, tenantEpochFloors, mandateEpochFloors);
             return;
         }
         try {
@@ -148,7 +198,16 @@ public class DurableExecutionLedger implements ExecutionLedger {
                 mandateEpochFloors.putAll(loaded);
             }
         } catch (IOException exception) {
+            releaseSilently();
             throw new IllegalStateException("Failed to load durable gateway ledger", exception);
+        }
+    }
+
+    private void releaseSilently() {
+        try {
+            close();
+        } catch (IOException ignored) {
+            // best effort cleanup
         }
     }
 

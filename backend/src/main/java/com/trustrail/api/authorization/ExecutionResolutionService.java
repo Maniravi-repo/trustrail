@@ -1,6 +1,9 @@
 package com.trustrail.api.authorization;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -9,6 +12,9 @@ import java.util.UUID;
 import com.trustrail.api.audit.AuditChainWriter;
 import com.trustrail.api.security.TenantActor;
 import com.trustrail.api.security.TenantContext;
+import com.trustrail.api.webauthn.VerifiedWebAuthnAssertion;
+import com.trustrail.api.webauthn.WebAuthnChallengeResponse;
+import com.trustrail.api.webauthn.WebAuthnService;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -16,24 +22,44 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Dual-control manual resolution for UNKNOWN execution states.
- * Prevents permanent budget starvation without permitting single-actor or
- * evidence-free release of spending reservations.
+ * Real two-session WebAuthn passkey resolution for UNKNOWN execution states (F-04).
+ * Step 1: First authorized approver signs a passkey assertion -> PENDING_SECOND_APPROVAL.
+ * Step 2: A second DISTINCT authenticated approver signs their own passkey assertion
+ *         over the exact same resolution + bankEvidenceRef -> COMPLETED.
+ * Neither approver may be the original transaction requester.
  */
 @Service
 public class ExecutionResolutionService {
 
     private final JdbcTemplate jdbcTemplate;
+    private final WebAuthnService webAuthnService;
     private final AuditChainWriter auditChainWriter;
     private final TenantContext tenantContext;
 
     public ExecutionResolutionService(
             JdbcTemplate jdbcTemplate,
+            WebAuthnService webAuthnService,
             AuditChainWriter auditChainWriter,
             TenantContext tenantContext) {
         this.jdbcTemplate = jdbcTemplate;
+        this.webAuthnService = webAuthnService;
         this.auditChainWriter = auditChainWriter;
         this.tenantContext = tenantContext;
+    }
+
+    @Transactional
+    public WebAuthnChallengeResponse startChallenge(
+            TenantActor actor, UUID decisionId, String resolution, String bankEvidenceRef) {
+        tenantContext.setTenant(actor.tenantId());
+        actor.requireAnyRole("ADMIN", "FINANCE");
+        Map<String, Object> target = lockUnknownExecution(actor, decisionId);
+        UUID requestedBy = (UUID) target.get("requestedBy");
+        if (requestedBy != null && requestedBy.equals(actor.userId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "The original transaction requester cannot resolve their own UNKNOWN execution");
+        }
+        String payloadHash = resolutionHash(decisionId, resolution, bankEvidenceRef);
+        return webAuthnService.startActionApproval(actor, payloadHash);
     }
 
     @Transactional
@@ -42,22 +68,107 @@ public class ExecutionResolutionService {
         tenantContext.setTenant(actor.tenantId());
         actor.requireAnyRole("ADMIN", "FINANCE");
 
-        if (actor.userId().equals(request.secondApproverId())) {
+        Map<String, Object> target = lockUnknownExecution(actor, decisionId);
+        UUID requestedBy = (UUID) target.get("requestedBy");
+        if (requestedBy != null && requestedBy.equals(actor.userId())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
-                    "Manual UNKNOWN resolution requires a distinct second approver");
-        }
-        Boolean validSecondApprover = jdbcTemplate.queryForObject("""
-                SELECT EXISTS (
-                  SELECT 1 FROM users
-                  WHERE tenant_id = ? AND id = ? AND status = 'ACTIVE'
-                    AND role IN ('ADMIN', 'FINANCE', 'APPROVER')
-                )
-                """, Boolean.class, actor.tenantId(), request.secondApproverId());
-        if (!Boolean.TRUE.equals(validSecondApprover)) {
-            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
-                    "secondApproverId must reference an active authorized approver in this tenant");
+                    "The original transaction requester cannot resolve their own UNKNOWN execution");
         }
 
+        String payloadHash = resolutionHash(decisionId, request.resolution(), request.bankEvidenceRef());
+        VerifiedWebAuthnAssertion verified = webAuthnService.verifyActionApproval(
+                actor, request.challengeId(), payloadHash, request.assertion());
+
+        List<Map<String, Object>> existingRows = jdbcTemplate.query("""
+                SELECT id, resolution, bank_evidence_ref, first_approver_id, status
+                FROM execution_resolution_requests
+                WHERE tenant_id = ? AND authorization_request_id = ?
+                FOR UPDATE
+                """, (rs, n) -> {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("id", rs.getObject("id", UUID.class));
+            map.put("resolution", rs.getString("resolution"));
+            map.put("bankEvidenceRef", rs.getString("bank_evidence_ref"));
+            map.put("firstApproverId", rs.getObject("first_approver_id", UUID.class));
+            map.put("status", rs.getString("status"));
+            return map;
+        }, actor.tenantId(), decisionId);
+
+        if (existingRows.isEmpty()) {
+            UUID resolutionId = jdbcTemplate.queryForObject("""
+                    INSERT INTO execution_resolution_requests (
+                        tenant_id, authorization_request_id, resolution, bank_evidence_ref,
+                        first_approver_id, first_challenge_id, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING_SECOND_APPROVAL')
+                    RETURNING id
+                    """, UUID.class, actor.tenantId(), decisionId, request.resolution(),
+                    request.bankEvidenceRef(), actor.userId(), verified.challengeId());
+            auditChainWriter.append(actor.tenantId(), actor.userId(),
+                    "EXECUTION_RESOLUTION_REQUESTED", "AUTHORIZATION_REQUEST", decisionId,
+                    Map.of("resolutionId", resolutionId,
+                            "resolution", request.resolution(),
+                            "bankEvidenceRef", request.bankEvidenceRef()));
+            return Map.of(
+                    "resolutionId", resolutionId,
+                    "decisionId", decisionId,
+                    "status", "PENDING_SECOND_APPROVAL",
+                    "firstApproverId", actor.userId(),
+                    "bankEvidenceRef", request.bankEvidenceRef());
+        }
+
+        Map<String, Object> existing = existingRows.getFirst();
+        if ("COMPLETED".equals(existing.get("status"))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "UNKNOWN execution was already resolved");
+        }
+        UUID firstApproverId = (UUID) existing.get("firstApproverId");
+        if (actor.userId().equals(firstApproverId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "A second distinct authenticated approver with a passkey is required");
+        }
+        if (!request.resolution().equals(existing.get("resolution"))
+                || !request.bankEvidenceRef().equals(existing.get("bankEvidenceRef"))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Second approval must match the exact resolution and bankEvidenceRef proposed by the first approver");
+        }
+
+        boolean succeeded = "CONFIRMED_SUCCEEDED".equals(request.resolution());
+        String newRequestStatus = succeeded ? "EXECUTED" : "EXECUTION_FAILED";
+        String newExecutionStatus = succeeded ? "SUCCEEDED" : "FAILED";
+
+        jdbcTemplate.update("""
+                UPDATE execution_resolution_requests
+                SET second_approver_id = ?, second_challenge_id = ?,
+                    status = 'COMPLETED', completed_at = now()
+                WHERE tenant_id = ? AND authorization_request_id = ? AND status = 'PENDING_SECOND_APPROVAL'
+                """, actor.userId(), verified.challengeId(), actor.tenantId(), decisionId);
+        jdbcTemplate.update("""
+                UPDATE authorization_requests SET status = ?
+                WHERE tenant_id = ? AND id = ? AND status = 'CONSUMED'
+                """, newRequestStatus, actor.tenantId(), decisionId);
+        jdbcTemplate.update("""
+                UPDATE execution_receipts SET execution_status = ?
+                WHERE tenant_id = ? AND authorization_request_id = ? AND execution_status = 'UNKNOWN'
+                """, newExecutionStatus, actor.tenantId(), decisionId);
+
+        auditChainWriter.append(actor.tenantId(), actor.userId(),
+                "EXECUTION_MANUALLY_RESOLVED", "AUTHORIZATION_REQUEST", decisionId,
+                Map.of("resolution", request.resolution(),
+                        "bankEvidenceRef", request.bankEvidenceRef(),
+                        "firstApproverId", firstApproverId,
+                        "secondApproverId", actor.userId()));
+
+        return Map.of(
+                "decisionId", decisionId,
+                "status", "COMPLETED",
+                "requestStatus", newRequestStatus,
+                "executionStatus", newExecutionStatus,
+                "bankEvidenceRef", request.bankEvidenceRef(),
+                "firstApproverId", firstApproverId,
+                "secondApproverId", actor.userId(),
+                "resolvedAt", Instant.now());
+    }
+
+    private Map<String, Object> lockUnknownExecution(TenantActor actor, UUID decisionId) {
         List<Map<String, Object>> rows = jdbcTemplate.query("""
                 SELECT ar.status, ar.requested_by, er.execution_status
                 FROM authorization_requests ar
@@ -80,36 +191,16 @@ public class ExecutionResolutionService {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Only CONSUMED executions with status UNKNOWN can be manually resolved");
         }
-        UUID requestedBy = (UUID) row.get("requestedBy");
-        if (requestedBy != null && (requestedBy.equals(actor.userId()) || requestedBy.equals(request.secondApproverId()))) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
-                    "The original transaction requester cannot resolve their own UNKNOWN execution");
+        return row;
+    }
+
+    public static String resolutionHash(UUID decisionId, String resolution, String bankEvidenceRef) {
+        String input = "TRUSTRAIL:RESOLVE:V1:" + decisionId + ":" + resolution + ":" + bankEvidenceRef;
+        try {
+            return HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception exception) {
+            throw new IllegalStateException("SHA-256 is unavailable", exception);
         }
-
-        boolean succeeded = "CONFIRMED_SUCCEEDED".equals(request.resolution());
-        String newRequestStatus = succeeded ? "EXECUTED" : "EXECUTION_FAILED";
-        String newExecutionStatus = succeeded ? "SUCCEEDED" : "FAILED";
-
-        jdbcTemplate.update("""
-                UPDATE authorization_requests SET status = ?
-                WHERE tenant_id = ? AND id = ? AND status = 'CONSUMED'
-                """, newRequestStatus, actor.tenantId(), decisionId);
-        jdbcTemplate.update("""
-                UPDATE execution_receipts SET execution_status = ?
-                WHERE tenant_id = ? AND authorization_request_id = ? AND execution_status = 'UNKNOWN'
-                """, newExecutionStatus, actor.tenantId(), decisionId);
-
-        auditChainWriter.append(actor.tenantId(), actor.userId(),
-                "EXECUTION_MANUALLY_RESOLVED", "AUTHORIZATION_REQUEST", decisionId,
-                Map.of("resolution", request.resolution(),
-                        "bankEvidenceRef", request.bankEvidenceRef(),
-                        "secondApproverId", request.secondApproverId()));
-
-        return Map.of(
-                "decisionId", decisionId,
-                "requestStatus", newRequestStatus,
-                "executionStatus", newExecutionStatus,
-                "bankEvidenceRef", request.bankEvidenceRef(),
-                "resolvedAt", Instant.now());
     }
 }

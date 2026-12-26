@@ -1,41 +1,96 @@
 package com.trustrail.gateway;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
  * Sandbox mock finance connector. Never moves real money or touches a bank.
- * Supports SUCCEEDED, FAILED, TIMEOUT (producing UNKNOWN), and status reconciliation.
+ * Independently verifies the customer-owned Ed25519 co-signature before
+ * executing so neither a compromised cloud key nor a caller bypassing the
+ * enforcer can trigger execution without local customer root approval (F-09).
  */
 @Component
 public class MockFinanceConnector {
 
+    public enum Mode {
+        SUCCEEDED, FAILED, TIMEOUT, THROW_AFTER_ACCEPT
+    }
+
     private final Map<String, String> authoritativeLedger = new ConcurrentHashMap<>();
+    private final AtomicInteger invocationCount = new AtomicInteger();
+    private volatile Mode mode = Mode.SUCCEEDED;
+    private volatile String trustedGatewayPublicKeyX509Base64;
+
+    @Autowired
+    public MockFinanceConnector(GatewaySigner gatewaySigner) {
+        this.trustedGatewayPublicKeyX509Base64 = gatewaySigner.publicKeyX509Base64();
+    }
+
+    void setModeForTest(Mode mode) {
+        this.mode = mode == null ? Mode.SUCCEEDED : mode;
+    }
+
+    void setTrustedGatewayKeyForTest(String publicKeyX509Base64) {
+        this.trustedGatewayPublicKeyX509Base64 = publicKeyX509Base64;
+    }
+
+    int invocationCount() {
+        return invocationCount.get();
+    }
 
     public GatewayModels.ExecutionOutcome execute(
-            String jti, BigDecimal amount, String currency, String simulationMode) {
-        String mode = simulationMode == null || simulationMode.isBlank()
-                ? "SUCCEEDED" : simulationMode.trim().toUpperCase(java.util.Locale.ROOT);
-        String reference = "MOCK-BANK-" + UUID.randomUUID().toString().substring(0, 12);
+            String jti,
+            String idempotencyReference,
+            BigDecimal amount,
+            String currency,
+            String beneficiaryFingerprint,
+            String coSignInput,
+            String localCoSignature) {
+        if (trustedGatewayPublicKeyX509Base64 == null || trustedGatewayPublicKeyX509Base64.isBlank()) {
+            throw new SecurityException("Connector missing trusted customer gateway public key");
+        }
+        if (coSignInput == null || localCoSignature == null || localCoSignature.isBlank()
+                || !GatewaySigner.verifyEd25519(
+                        trustedGatewayPublicKeyX509Base64,
+                        coSignInput.getBytes(StandardCharsets.UTF_8),
+                        localCoSignature)) {
+            throw new SecurityException("Connector rejected payment: invalid or missing customer co-signature");
+        }
+
+        invocationCount.incrementAndGet();
+        String existing = authoritativeLedger.get(idempotencyReference);
+        if (existing != null) {
+            return new GatewayModels.ExecutionOutcome(
+                    existing, idempotencyReference, "Idempotent replay at mock bank");
+        }
 
         return switch (mode) {
-            case "FAILED" -> {
-                authoritativeLedger.put(reference, "FAILED");
-                yield new GatewayModels.ExecutionOutcome("FAILED", reference, "Mock bank rejected payment");
+            case FAILED -> {
+                authoritativeLedger.put(idempotencyReference, "FAILED");
+                yield new GatewayModels.ExecutionOutcome(
+                        "FAILED", idempotencyReference, "Mock bank rejected payment");
             }
-            case "TIMEOUT" -> {
-                // Simulate bank accepting payment while network response timed out.
-                authoritativeLedger.put(reference, "SUCCEEDED");
-                yield new GatewayModels.ExecutionOutcome("UNKNOWN", reference, "Gateway timed out waiting for bank response");
+            case TIMEOUT -> {
+                authoritativeLedger.put(idempotencyReference, "SUCCEEDED");
+                yield new GatewayModels.ExecutionOutcome(
+                        "UNKNOWN", idempotencyReference, "Gateway timed out waiting for bank response");
             }
-            default -> {
-                authoritativeLedger.put(reference, "SUCCEEDED");
-                yield new GatewayModels.ExecutionOutcome("SUCCEEDED", reference,
-                        "Mock bank executed " + amount.toPlainString() + " " + currency + " for jti=" + jti);
+            case THROW_AFTER_ACCEPT -> {
+                authoritativeLedger.put(idempotencyReference, "SUCCEEDED");
+                throw new RuntimeException("Simulated network drop after bank accepted " + idempotencyReference);
+            }
+            case SUCCEEDED -> {
+                authoritativeLedger.put(idempotencyReference, "SUCCEEDED");
+                yield new GatewayModels.ExecutionOutcome(
+                        "SUCCEEDED", idempotencyReference,
+                        "Mock bank executed " + amount.toPlainString() + " " + currency
+                                + " to " + beneficiaryFingerprint + " for jti=" + jti);
             }
         };
     }

@@ -22,16 +22,19 @@ public class AuditController {
     private final TenantActorResolver actorResolver;
     private final AuditEventRepository auditEventRepository;
     private final AuditCheckpointService checkpointService;
+    private final AuditChainVerifier chainVerifier;
     private final TenantContext tenantContext;
 
     public AuditController(
             TenantActorResolver actorResolver,
             AuditEventRepository auditEventRepository,
             AuditCheckpointService checkpointService,
+            AuditChainVerifier chainVerifier,
             TenantContext tenantContext) {
         this.actorResolver = actorResolver;
         this.auditEventRepository = auditEventRepository;
         this.checkpointService = checkpointService;
+        this.chainVerifier = chainVerifier;
         this.tenantContext = tenantContext;
     }
 
@@ -60,5 +63,10 @@ public class AuditController {
             @RequestHeader("X-Tenant-ID") UUID tenantId,
             @RequestParam(defaultValue = "20") int limit) {
         return checkpointService.listCheckpoints(actorResolver.requireActor(tenantId), limit);
+    }
+
+    @GetMapping("/verify")
+    public Map<String, Object> verifyChain(@RequestHeader("X-Tenant-ID") UUID tenantId) {
+        return chainVerifier.verify(actorResolver.requireActor(tenantId));
     }
 }

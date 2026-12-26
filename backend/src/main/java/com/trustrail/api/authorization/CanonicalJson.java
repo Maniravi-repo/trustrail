@@ -78,8 +78,9 @@ public final class CanonicalJson {
         }
         String nfkc = Normalizer.normalize(raw, Normalizer.Form.NFKC);
         String stripped = nfkc.replaceAll("[\\p{Cf}\\p{Cc}]", "")
-                .replaceAll("[\\u2010-\\u2015\\u2212]", "-");
-        return stripped.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+                .replaceAll("[\\u2010-\\u2015\\u2212]", "-")
+                .replaceAll("[-/_.,\\s]+", "");
+        return stripped.toLowerCase(java.util.Locale.ROOT);
     }
 
     /**

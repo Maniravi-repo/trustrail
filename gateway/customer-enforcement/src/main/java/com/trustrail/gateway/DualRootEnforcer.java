@@ -4,10 +4,15 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.UUID;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -15,81 +20,203 @@ import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Dual-root enforcement coordinator.
- * Even if TrustRail Cloud's signing key is completely compromised, this service
- * independently enforces: pinned cloud signature, audience, expiry, local epoch
- * floors, local max single payment, local daily ceiling, and atomic one-time jti.
+ * Closes F-01, F-02, F-03, F-06, F-07, F-08, F-09, and F-10:
+ * - Recomputes canonical TRUSTRAIL:PAYMENT:V1: hash from paymentEnvelope
+ * - Pins issuer, tenant, key ID, and gateway audience
+ * - Requires fresh cloud revocation heartbeat when maxRevocationStalenessSeconds > 0
+ * - Consumes the authorization on TrustRail Cloud before calling the connector
+ * - Passes the customer-owned Ed25519 co-signature to the connector for verification
+ * - Confirms final execution status back to TrustRail Cloud (tracking pending confirms)
  */
 @Service
 public class DualRootEnforcer {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(DualRootEnforcer.class);
+
     private final GatewaySigner localSigner;
     private final ExecutionLedger ledger;
     private final MockFinanceConnector connector;
+    private final CloudControlPlaneClient cloudClient;
     private final ObjectMapper objectMapper;
     private final String gatewayId;
+    private final String expectedIssuer;
+    private final String expectedTenantId;
+    private final String expectedCloudKeyId;
     private final String cloudPublicKeyX509Base64;
     private final BigDecimal maxSinglePayment;
     private final BigDecimal dailyCeiling;
     private final String ceilingCurrency;
     private final long maxTokenTtlSeconds;
+    private final long maxRevocationStalenessSeconds;
+    private final boolean requireCloudSync;
+    private final AtomicReference<Instant> lastRevocationSyncAt = new AtomicReference<>(Instant.EPOCH);
+    private final Map<String, PendingConfirm> pendingConfirms = new ConcurrentHashMap<>();
 
+    public record PendingConfirm(String decisionId, String executionReference, String status) { }
+
+    @Autowired
     public DualRootEnforcer(
             GatewaySigner localSigner,
             ExecutionLedger ledger,
             MockFinanceConnector connector,
+            CloudControlPlaneClient cloudClient,
             ObjectMapper objectMapper,
             @Value("${trustrail.gateway.id:trustrail-local-integration}") String gatewayId,
+            @Value("${trustrail.gateway.expected-issuer:}") String expectedIssuer,
+            @Value("${trustrail.gateway.expected-tenant-id:}") String expectedTenantId,
+            @Value("${trustrail.gateway.expected-cloud-key-id:}") String expectedCloudKeyId,
             @Value("${trustrail.gateway.cloud-public-key-x509-base64:}") String cloudPublicKeyX509Base64,
             @Value("${trustrail.gateway.max-single-payment:5000.00}") BigDecimal maxSinglePayment,
             @Value("${trustrail.gateway.daily-ceiling:25000.00}") BigDecimal dailyCeiling,
             @Value("${trustrail.gateway.ceiling-currency:USD}") String ceilingCurrency,
-            @Value("${trustrail.gateway.max-token-ttl-seconds:300}") long maxTokenTtlSeconds) {
+            @Value("${trustrail.gateway.max-token-ttl-seconds:300}") long maxTokenTtlSeconds,
+            @Value("${trustrail.gateway.max-revocation-staleness-seconds:30}") long maxRevocationStalenessSeconds,
+            @Value("${trustrail.gateway.require-cloud-sync:true}") boolean requireCloudSync) {
         this.localSigner = localSigner;
         this.ledger = ledger;
         this.connector = connector;
+        this.cloudClient = cloudClient;
         this.objectMapper = objectMapper;
         this.gatewayId = gatewayId;
+        this.expectedIssuer = expectedIssuer;
+        this.expectedTenantId = expectedTenantId;
+        this.expectedCloudKeyId = expectedCloudKeyId;
         this.cloudPublicKeyX509Base64 = cloudPublicKeyX509Base64;
         this.maxSinglePayment = maxSinglePayment;
         this.dailyCeiling = dailyCeiling;
         this.ceilingCurrency = ceilingCurrency;
         this.maxTokenTtlSeconds = maxTokenTtlSeconds;
+        this.maxRevocationStalenessSeconds = maxRevocationStalenessSeconds;
+        this.requireCloudSync = requireCloudSync;
     }
 
     public GatewayModels.LedgerEntry verifyAndExecute(GatewayModels.ExecutePaymentRequest request) {
-        if (request == null || request.authorizationToken() == null || request.authorizationToken().isBlank()) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Missing TrustRail authorization token");
-        }
         if (cloudPublicKeyX509Base64 == null || cloudPublicKeyX509Base64.isBlank()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "Gateway cloud public key is not configured (failing closed)");
         }
-        if (request.currency() == null || !ceilingCurrency.equals(request.currency())) {
+        if (expectedIssuer == null || expectedIssuer.isBlank()
+                || expectedTenantId == null || expectedTenantId.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Gateway expected issuer and tenant ID must be pinned (failing closed)");
+        }
+        if (maxRevocationStalenessSeconds > 0) {
+            Instant lastSync = lastRevocationSyncAt.get();
+            if (lastSync == null || lastSync.plusSeconds(maxRevocationStalenessSeconds).isBefore(Instant.now())) {
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                        "Revocation state is stale; failing closed until cloud heartbeat refreshes");
+            }
+        }
+        if (request == null || request.authorizationToken() == null || request.authorizationToken().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Missing TrustRail authorization token");
+        }
+        if (request.paymentEnvelope() == null || request.paymentEnvelope().isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "Full canonical paymentEnvelope is required");
+        }
+
+        // 1. Validate canonical envelope structure and extract trusted payment fields ONLY from it.
+        Map<String, Object> envelope = request.paymentEnvelope();
+        if (!"1".equals(String.valueOf(envelope.get("schemaVersion")))) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "Unsupported paymentEnvelope schemaVersion");
+        }
+        String envTenantId = requireEnvelopeText(envelope, "tenantId");
+        String envAgentId = requireEnvelopeText(envelope, "agentId");
+        String envMandateId = requireEnvelopeText(envelope, "mandateId");
+        String envIntegrationId = requireEnvelopeText(envelope, "integrationId");
+        int envPolicyVersion = requireEnvelopeInt(envelope, "policyVersion");
+
+        Object rawAction = envelope.get("action");
+        if (!(rawAction instanceof Map<?, ?> actionMap)) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "paymentEnvelope.action object is required");
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> action = (Map<String, Object>) actionMap;
+        String envCurrency = requireEnvelopeText(action, "currency");
+        String envBeneficiaryFingerprint = requireEnvelopeText(action, "beneficiaryFingerprint");
+        BigDecimal envAmount = parsePositiveAmount(requireEnvelopeText(action, "amount"));
+        requireEnvelopeText(action, "supplierId");
+        requireEnvelopeText(action, "bankAccountId");
+        requireEnvelopeText(action, "invoiceReference");
+        requireEnvelopeText(action, "normalizedInvoiceReference");
+
+        if (!ceilingCurrency.equals(envCurrency)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "Payment currency does not match customer-enforced ceiling currency");
         }
-        if (request.amount() == null || request.amount().compareTo(BigDecimal.ZERO) <= 0) {
-            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Amount must be positive");
-        }
-        if (request.amount().compareTo(maxSinglePayment) > 0) {
+        if (envAmount.compareTo(maxSinglePayment) > 0) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "Amount exceeds customer-enforced single payment ceiling");
         }
+        if (!expectedTenantId.equals(envTenantId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Envelope tenantId does not match pinned gateway tenant");
+        }
+        if (!gatewayId.equals(envIntegrationId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Envelope integrationId does not match this gateway");
+        }
 
-        JsonNode claims = verifyCloudToken(request.authorizationToken());
+        // 2. Verify cloud JWT header (alg, typ, kid) and Ed25519 signature.
+        VerifiedToken verified = verifyCloudToken(request.authorizationToken());
+        JsonNode claims = verified.claims();
+        if (expectedCloudKeyId != null && !expectedCloudKeyId.isBlank()
+                && !expectedCloudKeyId.equals(verified.kid())) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
+                    "Cloud signing key ID (kid) is not pinned on this gateway");
+        }
+
+        // 3. Verify all pinned identity, scope, and policy claims.
         String issuer = requireNonBlankClaim(claims, "iss");
         String audience = requireNonBlankClaim(claims, "aud");
         String tenantId = requireNonBlankClaim(claims, "tenant_id");
+        String decisionId = requireNonBlankClaim(claims, "decision_id");
+        String agentId = requireNonBlankClaim(claims, "agent_id");
         String mandateId = requireNonBlankClaim(claims, "mandate_id");
-        String transactionHash = requireNonBlankClaim(claims, "transaction_hash");
+        String tokenTxHash = requireNonBlankClaim(claims, "transaction_hash");
         String jti = requireNonBlankClaim(claims, "jti");
-        if (issuer.isBlank() || !gatewayId.equals(audience)) {
+        if (!claims.path("policy_version").isIntegralNumber()) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Token missing integral policy_version");
+        }
+        int tokenPolicyVersion = claims.path("policy_version").asInt();
+
+        if (!expectedIssuer.equals(issuer)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Token issuer does not match pinned issuer");
+        }
+        if (!gatewayId.equals(audience)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Token audience does not match this gateway");
         }
-        if (!transactionHash.equals(request.transactionHash())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Transaction hash mismatch");
+        if (!expectedTenantId.equals(tenantId) || !envTenantId.equals(tenantId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Token tenant_id does not match pinned tenant");
+        }
+        if (!envAgentId.equals(agentId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Token agent_id does not match envelope");
+        }
+        if (!envMandateId.equals(mandateId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Token mandate_id does not match envelope");
+        }
+        if (!decisionId.equals(jti)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Token decision_id does not match jti");
+        }
+        if (envPolicyVersion != tokenPolicyVersion) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Token policy_version does not match envelope");
         }
 
+        // 4. Recompute canonical hash directly from paymentEnvelope.
+        String computedHash = CanonicalJson.hashPaymentEnvelope(objectMapper, envelope);
+        if (!computedHash.equals(tokenTxHash)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Recomputed transaction hash does not match signed cloud token");
+        }
+        if (request.transactionHash() != null && !request.transactionHash().isBlank()
+                && !computedHash.equals(request.transactionHash())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Caller transactionHash does not match recomputed envelope hash");
+        }
+
+        // 5. Verify bounded token lifetime and revocation epoch floors.
         if (!claims.path("iat").isIntegralNumber() || !claims.path("exp").isIntegralNumber()) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Token missing integral iat/exp");
         }
@@ -97,30 +224,37 @@ public class DualRootEnforcer {
         long iat = claims.path("iat").asLong();
         long exp = claims.path("exp").asLong();
         if (exp <= nowEpoch || iat <= 0 || iat > nowEpoch + 5 || exp <= iat || exp - iat > maxTokenTtlSeconds) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Authorization token expired, future-dated, or TTL exceeded");
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Authorization token expired, future-dated, or TTL exceeded");
         }
 
         if (!claims.path("tenant_epoch").isIntegralNumber() || !claims.path("mandate_epoch").isIntegralNumber()) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Token missing required revocation epoch claims");
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
+                    "Token missing required revocation epoch claims");
         }
         long tokenTenantEpoch = claims.path("tenant_epoch").asLong();
         long tokenMandateEpoch = claims.path("mandate_epoch").asLong();
-        if (tokenTenantEpoch < ledger.tenantEpochFloor(tenantId)) {
+        if (tokenTenantEpoch <= 0 || tokenMandateEpoch <= 0) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Revocation epochs must be positive");
+        }
+        if (tokenTenantEpoch < ledger.tenantEpochFloor(expectedTenantId)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Stale tenant revocation epoch");
         }
         if (tokenMandateEpoch < ledger.mandateEpochFloor(mandateId)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Stale mandate revocation epoch");
         }
 
-        String coSignInput = "TRUSTRAIL:CEA:V1:" + jti + ":" + transactionHash + ":"
-                + request.amount().stripTrailingZeros().toPlainString() + ":" + request.currency();
+        // 6. Produce customer-owned co-signature over exact verified envelope fields.
+        String coSignInput = "TRUSTRAIL:CEA:V1:" + jti + ":" + computedHash + ":"
+                + CanonicalJson.canonicalAmount(envAmount) + ":" + envCurrency + ":" + envBeneficiaryFingerprint;
         String localCoSignature = localSigner.sign(coSignInput.getBytes(StandardCharsets.UTF_8));
 
+        // 7. Atomically reserve global daily ceiling and jti locally as EXECUTING.
         Instant now = Instant.now();
+        String idempotencyRef = "TR-" + jti;
         GatewayModels.LedgerEntry reservation = new GatewayModels.LedgerEntry(
-                jti, tenantId, mandateId, transactionHash, request.amount(), request.currency(),
-                "PENDING-" + UUID.randomUUID().toString().substring(0, 8),
-                "CONSUMED", localCoSignature, localSigner.keyId(), now, now);
+                jti, expectedTenantId, mandateId, computedHash, envAmount, envCurrency,
+                idempotencyRef, "EXECUTING", localCoSignature, localSigner.keyId(), now, now);
 
         boolean reserved;
         try {
@@ -132,26 +266,89 @@ public class DualRootEnforcer {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Authorization receipt jti already consumed");
         }
 
-        GatewayModels.ExecutionOutcome outcome = connector.execute(
-                jti, request.amount(), request.currency(), request.simulationMode());
-        return ledger.updateOutcome(jti, outcome.status(), outcome.executionReference());
+        // 8. Consume authorization in TrustRail Cloud BEFORE calling the finance connector (F-03).
+        if (requireCloudSync) {
+            try {
+                cloudClient.consume(request.authorizationToken(), computedHash, gatewayId, "gw-con-" + jti);
+            } catch (ResponseStatusException cloudErr) {
+                ledger.updateOutcome(jti, "FAILED", idempotencyRef);
+                throw cloudErr;
+            }
+        }
+
+        // 9. Execute with customer co-signature verified by the connector (F-09).
+        GatewayModels.ExecutionOutcome outcome;
+        try {
+            outcome = connector.execute(
+                    jti, idempotencyRef, envAmount, envCurrency, envBeneficiaryFingerprint,
+                    coSignInput, localCoSignature);
+        } catch (Exception exception) {
+            GatewayModels.LedgerEntry unknown = ledger.updateOutcome(jti, "UNKNOWN", idempotencyRef);
+            tryConfirmCloud(jti, decisionId, unknown.executionReference(), "UNKNOWN");
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                    "Downstream connector error; payment marked UNKNOWN for reconciliation");
+        }
+
+        GatewayModels.LedgerEntry updated = ledger.updateOutcome(jti, outcome.status(), outcome.executionReference());
+        tryConfirmCloud(jti, decisionId, updated.executionReference(), updated.status());
+        return updated;
+    }
+
+    public int flushPendingConfirmations() {
+        int flushed = 0;
+        for (Map.Entry<String, PendingConfirm> entry : pendingConfirms.entrySet()) {
+            String jti = entry.getKey();
+            PendingConfirm pc = entry.getValue();
+            try {
+                cloudClient.confirm(pc.decisionId(), pc.executionReference(), pc.status(), "gw-cnf-" + jti);
+                pendingConfirms.remove(jti);
+                flushed++;
+            } catch (Exception exception) {
+                LOGGER.warn("Deferred cloud confirmation retry failed for jti={}: {}", jti, exception.getMessage());
+            }
+        }
+        return flushed;
+    }
+
+    public int pendingConfirmCount() {
+        return pendingConfirms.size();
+    }
+
+    private void tryConfirmCloud(String jti, String decisionId, String executionReference, String status) {
+        if (!requireCloudSync) {
+            return;
+        }
+        try {
+            cloudClient.confirm(decisionId, executionReference, status, "gw-cnf-" + jti);
+            pendingConfirms.remove(jti);
+        } catch (Exception exception) {
+            pendingConfirms.put(jti, new PendingConfirm(decisionId, executionReference, status));
+            LOGGER.warn("Queued cloud confirmation for retry (jti={}, status={}): {}",
+                    jti, status, exception.getMessage());
+        }
     }
 
     public GatewayModels.LedgerEntry reconcile(String jti) {
         GatewayModels.LedgerEntry existing = ledger.find(jti)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Execution not found"));
-        if (!"UNKNOWN".equals(existing.status())) {
+        if ("SUCCEEDED".equals(existing.status()) || "FAILED".equals(existing.status())) {
             return existing;
         }
         String confirmed = connector.queryStatus(existing.executionReference());
         if ("UNKNOWN".equals(confirmed)) {
+            if (!"UNKNOWN".equals(existing.status())) {
+                return ledger.updateOutcome(jti, "UNKNOWN", existing.executionReference());
+            }
             return existing;
         }
-        return ledger.updateOutcome(jti, confirmed, existing.executionReference());
+        GatewayModels.LedgerEntry resolved = ledger.updateOutcome(jti, confirmed, existing.executionReference());
+        tryConfirmCloud(jti, jti, resolved.executionReference(), resolved.status());
+        return resolved;
     }
 
     public void applyRevocation(GatewayModels.RevocationUpdateRequest request) {
         ledger.advanceEpochs(request.tenantId(), request.tenantEpoch(), request.mandateId(), request.mandateEpoch());
+        lastRevocationSyncAt.set(Instant.now());
     }
 
     public GatewayModels.GatewayStatusResponse status() {
@@ -160,7 +357,7 @@ public class DualRootEnforcer {
                 ledger.allTenantEpochs(), ledger.allMandateEpochs());
     }
 
-    private JsonNode verifyCloudToken(String compactJwt) {
+    private VerifiedToken verifyCloudToken(String compactJwt) {
         try {
             String[] parts = compactJwt.split("\\.", -1);
             if (parts.length != 3 || parts[0].isBlank() || parts[1].isBlank() || parts[2].isBlank()) {
@@ -170,11 +367,16 @@ public class DualRootEnforcer {
             if (!"EdDSA".equals(header.path("alg").asText()) || !"JWT".equals(header.path("typ").asText())) {
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Cloud token header must be EdDSA JWT");
             }
+            String kid = header.path("kid").asText("");
+            if (kid.isBlank()) {
+                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Cloud token header missing kid");
+            }
             byte[] signingInput = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
             if (!GatewaySigner.verifyEd25519(cloudPublicKeyX509Base64, signingInput, parts[2])) {
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid cloud token signature");
             }
-            return objectMapper.readTree(Base64.getUrlDecoder().decode(parts[1]));
+            JsonNode claims = objectMapper.readTree(Base64.getUrlDecoder().decode(parts[1]));
+            return new VerifiedToken(kid, claims);
         } catch (ResponseStatusException exception) {
             throw exception;
         } catch (Exception exception) {
@@ -182,11 +384,43 @@ public class DualRootEnforcer {
         }
     }
 
+    private record VerifiedToken(String kid, JsonNode claims) { }
+
     private static String requireNonBlankClaim(JsonNode claims, String field) {
         JsonNode node = claims.path(field);
         if (!node.isTextual() || node.asText().isBlank()) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Token missing required claim: " + field);
         }
         return node.asText();
+    }
+
+    private static String requireEnvelopeText(Map<String, Object> map, String field) {
+        Object value = map.get(field);
+        if (value == null || String.valueOf(value).isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "paymentEnvelope missing required field: " + field);
+        }
+        return String.valueOf(value);
+    }
+
+    private static int requireEnvelopeInt(Map<String, Object> map, String field) {
+        Object value = map.get(field);
+        if (value instanceof Number num) {
+            return num.intValue();
+        }
+        throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                "paymentEnvelope missing integer field: " + field);
+    }
+
+    private static BigDecimal parsePositiveAmount(String raw) {
+        try {
+            BigDecimal amount = new BigDecimal(raw);
+            if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+                throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Amount must be positive");
+            }
+            return amount;
+        } catch (NumberFormatException exception) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Invalid decimal amount in envelope");
+        }
     }
 }

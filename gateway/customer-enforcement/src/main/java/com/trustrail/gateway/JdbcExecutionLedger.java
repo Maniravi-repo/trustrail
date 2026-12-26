@@ -33,6 +33,8 @@ public class JdbcExecutionLedger implements ExecutionLedger {
         this.jdbcTemplate = jdbcTemplate;
     }
 
+    private static final String GLOBAL_CEILING_SCOPE = "*";
+
     @Override
     @Transactional
     public boolean tryReserve(GatewayModels.LedgerEntry candidate, BigDecimal dailyCeiling, Instant now) {
@@ -40,12 +42,12 @@ public class JdbcExecutionLedger implements ExecutionLedger {
                 INSERT INTO gateway_ceiling_locks (tenant_id, currency)
                 VALUES (?, ?)
                 ON CONFLICT (tenant_id, currency) DO NOTHING
-                """, candidate.tenantId(), candidate.currency());
+                """, GLOBAL_CEILING_SCOPE, candidate.currency());
         jdbcTemplate.query("""
                 SELECT tenant_id FROM gateway_ceiling_locks
                 WHERE tenant_id = ? AND currency = ?
                 FOR UPDATE
-                """, rs -> null, candidate.tenantId(), candidate.currency());
+                """, rs -> null, GLOBAL_CEILING_SCOPE, candidate.currency());
 
         Boolean exists = jdbcTemplate.queryForObject(
                 "SELECT EXISTS (SELECT 1 FROM gateway_ledger_entries WHERE jti = ?)",
@@ -55,14 +57,14 @@ public class JdbcExecutionLedger implements ExecutionLedger {
         }
 
         Instant windowStart = now.minus(24, ChronoUnit.HOURS);
+        // Global daily ceiling across ALL entries for this currency (never partitioned by token tenant_id).
+        // Reservations are held regardless of self-reported FAILED status until independently reconciled.
         BigDecimal reservedLast24h = jdbcTemplate.queryForObject("""
                 SELECT COALESCE(SUM(amount), 0)
                 FROM gateway_ledger_entries
-                WHERE tenant_id = ?
-                  AND currency = ?
+                WHERE currency = ?
                   AND consumed_at > ?
-                  AND status <> 'FAILED'
-                """, BigDecimal.class, candidate.tenantId(), candidate.currency(), Timestamp.from(windowStart));
+                """, BigDecimal.class, candidate.currency(), Timestamp.from(windowStart));
         BigDecimal current = reservedLast24h == null ? BigDecimal.ZERO : reservedLast24h;
         if (current.add(candidate.amount()).compareTo(dailyCeiling) > 0) {
             throw new IllegalStateException("Local customer daily spending ceiling exceeded");

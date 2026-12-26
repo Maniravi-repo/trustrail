@@ -1,4 +1,6 @@
 # Full-stack local sandbox compose (Postgres + Keycloak + Cloud API + Customer Gateway + Console)
+# F-18 fix: Cloud API and Customer Enforcement Gateway use SEPARATE PostgreSQL databases
+# and credentials so their Flyway histories (both starting at V1) never collide.
 # Usage: docker compose -f infra/compose.full.yaml up --build
 services:
   postgres:
@@ -11,6 +13,18 @@ services:
       - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U trustrail -d trustrail"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  postgres-gateway:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: trustrail_gateway
+      POSTGRES_PASSWORD: ${GATEWAY_DB_PASSWORD:-trustrail_gw_local_only}
+      POSTGRES_DB: trustrail_gateway
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trustrail_gateway -d trustrail_gateway"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -50,20 +64,24 @@ services:
   gateway:
     build: ../gateway/customer-enforcement
     depends_on:
-      postgres:
+      postgres-gateway:
         condition: service_healthy
     environment:
       GATEWAY_PORT: 8090
       GATEWAY_ID: trustrail-local-integration
       GATEWAY_AUTH_TOKEN: ${GATEWAY_AUTH_TOKEN:?Set GATEWAY_AUTH_TOKEN}
+      GATEWAY_EXPECTED_ISSUER: ${GATEWAY_EXPECTED_ISSUER:-trustrail-local}
+      GATEWAY_EXPECTED_TENANT_ID: ${GATEWAY_EXPECTED_TENANT_ID:-}
       GATEWAY_CLOUD_PUBLIC_KEY_X509_BASE64: ${GATEWAY_CLOUD_PUBLIC_KEY_X509_BASE64:-}
+      GATEWAY_ALLOW_EPHEMERAL_SIGNING_KEY: ${GATEWAY_ALLOW_EPHEMERAL_SIGNING_KEY:-false}
+      GATEWAY_CLOUD_BASE_URL: http://api:8080
       GATEWAY_MAX_SINGLE_PAYMENT: "5000.00"
       GATEWAY_DAILY_CEILING: "25000.00"
       GATEWAY_CEILING_CURRENCY: USD
       trustrail.gateway.ledger-mode: postgres
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/trustrail
-      SPRING_DATASOURCE_USERNAME: trustrail
-      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-trustrail_local_only}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres-gateway:5432/trustrail_gateway
+      SPRING_DATASOURCE_USERNAME: trustrail_gateway
+      SPRING_DATASOURCE_PASSWORD: ${GATEWAY_DB_PASSWORD:-trustrail_gw_local_only}
     ports:
       - "8090:8090"
 
@@ -71,5 +89,6 @@ services:
     build: ../frontend
     depends_on:
       - api
+      - keycloak
     ports:
       - "8080:80"

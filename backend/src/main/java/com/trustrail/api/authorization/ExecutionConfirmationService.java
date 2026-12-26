@@ -81,13 +81,24 @@ public class ExecutionConfirmationService {
                     "Decision must be consumed by this integration before execution can be confirmed");
         }
 
+        // F-13: Allow an audited transition from UNKNOWN -> SUCCEEDED or FAILED on the same executionReference.
         UUID executionReceiptId;
-        try {
-            executionReceiptId = executionRepository.insert(actor.tenantId(), request.decisionId(),
-                    decision.receiptId(), request.executionReference(), request.executionStatus(), evidenceJson);
-        } catch (DuplicateKeyException exception) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "executionReference is already recorded in this tenant");
+        var unknownExisting = !"UNKNOWN".equals(request.executionStatus())
+                ? executionRepository.findUnknownReceiptIdForUpdate(
+                        actor.tenantId(), request.decisionId(), request.executionReference())
+                : java.util.Optional.<UUID>empty();
+        if (unknownExisting.isPresent()) {
+            executionReceiptId = unknownExisting.get();
+            executionRepository.transitionUnknownStatus(
+                    actor.tenantId(), executionReceiptId, request.executionStatus(), evidenceJson);
+        } else {
+            try {
+                executionReceiptId = executionRepository.insert(actor.tenantId(), request.decisionId(),
+                        decision.receiptId(), request.executionReference(), request.executionStatus(), evidenceJson);
+            } catch (DuplicateKeyException exception) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "executionReference is already recorded in this tenant");
+            }
         }
         executionRepository.updateRequestStatus(actor.tenantId(), request.decisionId(), request.executionStatus());
         executionRepository.completeIdempotency(actor.tenantId(), actor.integrationId(), idempotencyKey,

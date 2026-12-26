@@ -18,16 +18,19 @@ public class EmergencyLockdownService {
     private final JdbcTemplate jdbcTemplate;
     private final AuditChainWriter auditChainWriter;
     private final SecurityIncidentService incidentService;
+    private final GatewayRevocationPushService revocationPushService;
     private final TenantContext tenantContext;
 
     public EmergencyLockdownService(
             JdbcTemplate jdbcTemplate,
             AuditChainWriter auditChainWriter,
             SecurityIncidentService incidentService,
+            GatewayRevocationPushService revocationPushService,
             TenantContext tenantContext) {
         this.jdbcTemplate = jdbcTemplate;
         this.auditChainWriter = auditChainWriter;
         this.incidentService = incidentService;
+        this.revocationPushService = revocationPushService;
         this.tenantContext = tenantContext;
     }
 
@@ -124,6 +127,11 @@ public class EmergencyLockdownService {
                 actor.tenantId(), "CRITICAL", "EMERGENCY_LOCKDOWN",
                 "Emergency freeze triggered for " + request.targetType() + " (" + targetRef + ")",
                 request.reason(), request.targetType(), resourceId);
+        revocationPushService.pushRevocation(
+                actor.tenantId(),
+                newTenantEpoch == null ? 1L : newTenantEpoch,
+                "MANDATE".equals(request.targetType()) ? targetRef : null,
+                0L);
 
         return new EmergencyFreezeResponse(
                 request.targetType(), targetRef,

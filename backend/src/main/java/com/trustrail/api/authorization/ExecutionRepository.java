@@ -72,17 +72,15 @@ public class ExecutionRepository {
     }
 
     public void updateRequestStatus(UUID tenantId, UUID decisionId, String executionStatus) {
-        String requestStatus = switch (executionStatus) {
-            case "SUCCEEDED" -> "EXECUTED";
-            case "FAILED" -> "EXECUTION_FAILED";
-            default -> null;
-        };
-        if (requestStatus != null) {
+        // F-15: Only SUCCEEDED transitions CONSUMED -> EXECUTED. A self-reported FAILED claim
+        // does NOT automatically release the spending reservation or duplicate-invoice lock
+        // until confirmed by independent bank reconciliation or dual-control passkey resolution.
+        if ("SUCCEEDED".equals(executionStatus)) {
             jdbcTemplate.update("""
                     UPDATE authorization_requests
-                    SET status = ?
+                    SET status = 'EXECUTED'
                     WHERE tenant_id = ? AND id = ? AND decision = 'ALLOW' AND status = 'CONSUMED'
-                    """, requestStatus, tenantId, decisionId);
+                    """, tenantId, decisionId);
         }
     }
 
@@ -93,6 +91,24 @@ public class ExecutionRepository {
                 SET execution_receipt_id = ?
                 WHERE tenant_id = ? AND integration_client_id = ? AND idempotency_key = ?
                 """, executionReceiptId, tenantId, integrationClientId, key);
+    }
+
+    public Optional<UUID> findUnknownReceiptIdForUpdate(UUID tenantId, UUID decisionId, String executionReference) {
+        List<UUID> ids = jdbcTemplate.query("""
+                SELECT id FROM execution_receipts
+                WHERE tenant_id = ? AND authorization_request_id = ?
+                  AND execution_reference = ? AND execution_status = 'UNKNOWN'
+                FOR UPDATE
+                """, (rs, n) -> rs.getObject("id", UUID.class), tenantId, decisionId, executionReference);
+        return ids.stream().findFirst();
+    }
+
+    public void transitionUnknownStatus(UUID tenantId, UUID receiptId, String newStatus, String evidenceJson) {
+        jdbcTemplate.update("""
+                UPDATE execution_receipts
+                SET execution_status = ?, execution_evidence = CAST(? AS jsonb)
+                WHERE tenant_id = ? AND id = ? AND execution_status = 'UNKNOWN'
+                """, newStatus, evidenceJson, tenantId, receiptId);
     }
 
     public Optional<ExecutionReceiptResponse> find(UUID tenantId, UUID receiptId) {

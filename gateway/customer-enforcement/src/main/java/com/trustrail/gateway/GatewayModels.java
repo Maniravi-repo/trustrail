@@ -4,16 +4,21 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Map;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
 public record GatewayModels() {
 
+    /**
+     * Public execution request bound strictly to the canonical payment envelope.
+     * Unknown properties (including any caller-supplied simulationMode) are rejected.
+     */
+    @JsonIgnoreProperties(ignoreUnknown = false)
     public record ExecutePaymentRequest(
             String authorizationToken,
             String transactionHash,
-            BigDecimal amount,
-            String currency,
-            String beneficiaryFingerprint,
-            String simulationMode) { }
+            Map<String, Object> paymentEnvelope) { }
 
+    @JsonIgnoreProperties(ignoreUnknown = false)
     public record RevocationUpdateRequest(
             String tenantId,
             String mandateId,

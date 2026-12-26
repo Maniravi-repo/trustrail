@@ -68,12 +68,8 @@ public class AuditChainWriter {
                 """, (resultSet, rowNumber) -> resultSet.getString(1), tenantId);
         String previousHash = previousHashes.stream().findFirst().orElse(null);
 
-        String payloadJson;
-        try {
-            payloadJson = objectMapper.writeValueAsString(new LinkedHashMap<>(eventPayload));
-        } catch (JsonProcessingException exception) {
-            throw new IllegalStateException("Could not serialize the audit payload", exception);
-        }
+        String payloadJson = com.trustrail.api.authorization.CanonicalJson.canonicalize(
+                objectMapper, new LinkedHashMap<>(eventPayload));
 
         Instant occurredAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
         String eventHash = sha256(
@@ -83,10 +79,10 @@ public class AuditChainWriter {
         jdbcTemplate.update("""
                 INSERT INTO audit_events (
                     tenant_id, actor_type, actor_id, event_type, resource_type, resource_id,
-                    event_payload, previous_event_hash, event_hash, occurred_at
-                ) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?)
+                    event_payload, canonical_payload, previous_event_hash, event_hash, occurred_at
+                ) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?)
                 """, tenantId, actorType, actorId, eventType, resourceType, resourceId, payloadJson,
-                previousHash, eventHash, Timestamp.from(occurredAt));
+                payloadJson, previousHash, eventHash, Timestamp.from(occurredAt));
     }
 
     private static String sha256(String... values) {

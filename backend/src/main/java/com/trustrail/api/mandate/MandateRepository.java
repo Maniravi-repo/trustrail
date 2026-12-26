@@ -100,14 +100,12 @@ public class MandateRepository {
 
     public MandateRecord updateStatus(UUID tenantId, UUID mandateId, String status) {
         if ("REVOKED".equals(status)) {
+            // F-27: Bump only the revoked mandate's epoch so unrelated active mandates survive.
             jdbcTemplate.update("""
                     UPDATE mandates
                     SET status = ?, revocation_epoch = revocation_epoch + 1
                     WHERE tenant_id = ? AND id = ?
                     """, status, tenantId, mandateId);
-            jdbcTemplate.update("""
-                    UPDATE tenants SET revocation_epoch = revocation_epoch + 1 WHERE id = ?
-                    """, tenantId);
         } else {
             jdbcTemplate.update("UPDATE mandates SET status = ? WHERE tenant_id = ? AND id = ?",
                     status, tenantId, mandateId);

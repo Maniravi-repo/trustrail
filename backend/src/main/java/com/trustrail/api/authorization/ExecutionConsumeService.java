@@ -77,7 +77,7 @@ public class ExecutionConsumeService {
             if (existing.decisionId() == null || existing.consumedAt() == null) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Token consumption is still pending");
             }
-            return new ConsumeResponse(existing.decisionId(), request.transactionHash(), existing.consumedAt());
+            return new ConsumeResponse(existing.decisionId(), request.transactionHash(), existing.consumedAt(), true);
         }
 
         UUID decisionId = tokenDecisionId(request.authorizationToken(), actor.tenantId());
@@ -114,7 +114,7 @@ public class ExecutionConsumeService {
         auditChainWriter.appendIntegration(actor.tenantId(), actor.integrationId(), "AUTHORIZATION_CONSUMED",
                 "AUTHORIZATION_REQUEST", decisionId,
                 java.util.Map.of("transactionHash", request.transactionHash(), "integrationId", actor.clientId()));
-        return new ConsumeResponse(decisionId, request.transactionHash(), consumedAt);
+        return new ConsumeResponse(decisionId, request.transactionHash(), consumedAt, false);
     }
 
     private void revalidateBeforeConsume(

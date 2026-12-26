@@ -59,6 +59,11 @@ public class PolicySetService {
         if ("ACTIVE".equals(current.status())) {
             return PolicySetResponse.from(current);
         }
+        // F-14: Maker-checker enforcement — policy author cannot activate their own policy.
+        if (current.createdBy().equals(actor.userId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "A different authorized user must activate a policy set (maker-checker)");
+        }
         repository.archiveActiveByName(actor.tenantId(), current.name());
         PolicySetRecord activated = repository.markActive(actor.tenantId(), policyId);
         auditChainWriter.append(actor.tenantId(), actor.userId(), "POLICY_SET_ACTIVATED",
@@ -68,7 +73,8 @@ public class PolicySetService {
     }
 
     private static void validateRules(Map<String, Object> rules) {
-        for (String numericKey : List.of("humanApprovalAbove", "maxPerTransaction")) {
+        for (String numericKey : List.of(
+                "humanApprovalAbove", "maxPerTransaction", "supplierDailyLimit", "supplierWeeklyLimit")) {
             Object raw = rules.get(numericKey);
             if (raw == null) {
                 continue;

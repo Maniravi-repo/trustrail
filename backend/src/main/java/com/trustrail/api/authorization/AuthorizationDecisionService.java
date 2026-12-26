@@ -259,13 +259,19 @@ public class AuthorizationDecisionService {
         claims.put("iat", stored.issuedAt().getEpochSecond());
         claims.put("exp", stored.expiresAt().getEpochSecond());
         claims.put("jti", stored.id());
-        Object tenantEpoch = stored.receiptPayload() == null ? null : stored.receiptPayload().get("tenantEpoch");
-        Object mandateEpoch = stored.receiptPayload() == null ? null : stored.receiptPayload().get("mandateEpoch");
-        if (tenantEpoch != null) {
-            claims.put("tenant_epoch", tenantEpoch);
-        }
-        if (mandateEpoch != null) {
-            claims.put("mandate_epoch", mandateEpoch);
+        if (stored.receiptPayload() != null) {
+            for (String[] pair : new String[][] {
+                    {"agentId", "agent_id"},
+                    {"mandateVersion", "mandate_version"},
+                    {"policyVersion", "policy_version"},
+                    {"tenantEpoch", "tenant_epoch"},
+                    {"mandateEpoch", "mandate_epoch"}
+            }) {
+                Object val = stored.receiptPayload().get(pair[0]);
+                if (val != null) {
+                    claims.put(pair[1], val);
+                }
+            }
         }
         String encodedHeader = base64(json(header).getBytes(StandardCharsets.UTF_8));
         String encodedClaims = base64(json(claims).getBytes(StandardCharsets.UTF_8));

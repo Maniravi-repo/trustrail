@@ -34,6 +34,8 @@ trustrail:
   alerts:
     webhook-url: ${TRUSTRAIL_ALERT_WEBHOOK_URL:}
     webhook-secret: ${TRUSTRAIL_ALERT_WEBHOOK_SECRET:}
+  gateway:
+    push-auth-token: ${TRUSTRAIL_GATEWAY_PUSH_AUTH_TOKEN:}
 
 management:
   endpoints:

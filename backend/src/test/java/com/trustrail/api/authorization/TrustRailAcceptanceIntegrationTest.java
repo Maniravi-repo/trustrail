@@ -51,6 +51,7 @@ import com.trustrail.api.reconciliation.ReconciliationService;
 import com.trustrail.api.security.EmergencyFreezeRequest;
 import com.trustrail.api.security.EmergencyFreezeResponse;
 import com.trustrail.api.security.EmergencyLockdownService;
+import com.trustrail.api.security.GatewayRevocationPushService;
 import com.trustrail.api.security.IntegrationActor;
 import com.trustrail.api.security.SecurityIncidentService;
 import com.trustrail.api.security.TenantActor;
@@ -171,7 +172,7 @@ class TrustRailAcceptanceIntegrationTest {
     void setUpServicesAndFixture() {
         adminJdbc.execute("""
                 TRUNCATE TABLE
-                  execution_confirm_idempotency, execution_consume_idempotency, execution_receipts,
+                  execution_confirm_idempotency, execution_consume_idempotency, execution_resolution_requests, execution_receipts,
                   decision_receipts, authorization_tokens, approval_requests,
                   authorization_idempotency, authorization_requests, mandates,
                   supplier_bank_accounts, suppliers, agent_credentials, agents,
@@ -474,7 +475,7 @@ class TrustRailAcceptanceIntegrationTest {
                         fixture.verifiedAccountId, new BigDecimal("2600.00"), "INV-B3")));
         assertEquals("ALLOW", d2.decision());
 
-        // Consume d2 and confirm FAILED -> status becomes EXECUTION_FAILED, releasing reservation.
+        // Consume d2 and confirm FAILED -> F-15: stays CONSUMED (reservation held until bank reconciliation / dual-control resolution).
         inTx(() -> consumeService.consume(
                 fixture.integration, "idem-consume-d2",
                 new ConsumeRequest(d2.authorizationToken(), d2.transactionHash(), fixture.integration.clientId())));
@@ -484,14 +485,14 @@ class TrustRailAcceptanceIntegrationTest {
                         objectMapper.createObjectNode())));
         String failedStatus = adminJdbc.queryForObject(
                 "SELECT status FROM authorization_requests WHERE id = ?", String.class, d2.decisionId());
-        assertEquals("EXECUTION_FAILED", failedStatus);
+        assertEquals("CONSUMED", failedStatus);
 
-        // Full 5,000 budget is available again after FAILED execution.
+        // With reservation still held, requesting $2,600 exceeds remaining $2,400 -> DENY.
         AuthorizationDecisionResponse d3 = inTx(() -> decisionService.evaluate(
                 fixture.principal, "idem-budget-0004",
                 paymentRequest(fixture.agentId, fixture.mandateId, fixture.supplierId,
                         fixture.verifiedAccountId, new BigDecimal("2600.00"), "INV-B4")));
-        assertEquals("ALLOW", d3.decision());
+        assertEquals("DENY", d3.decision());
     }
 
     @Test
@@ -502,7 +503,11 @@ class TrustRailAcceptanceIntegrationTest {
                 new PolicySetCreateRequest("finance-controls", Map.of("humanApprovalAbove", 1000))));
         assertEquals("DRAFT", v1.status());
         assertEquals(1, v1.version());
-        PolicySetResponse v1Active = inTx(() -> policySetService.activate(fixture.principal, v1.id()));
+        // F-14: Author cannot activate their own policy (403); independent approver activates.
+        ResponseStatusException selfActivate = assertThrows(ResponseStatusException.class, () ->
+                inTx(() -> policySetService.activate(fixture.principal, v1.id())));
+        assertEquals(HttpStatus.FORBIDDEN, selfActivate.getStatusCode());
+        PolicySetResponse v1Active = inTx(() -> policySetService.activate(fixture.approver, v1.id()));
         assertEquals("ACTIVE", v1Active.status());
 
         // $1,500 is under mandate threshold ($3,000) but above policy v1 threshold ($1,000) -> REQUIRE_APPROVAL.
@@ -519,7 +524,7 @@ class TrustRailAcceptanceIntegrationTest {
                 fixture.principal,
                 new PolicySetCreateRequest("finance-controls", Map.of("maxPerTransaction", 800))));
         assertEquals(2, v2.version());
-        inTx(() -> policySetService.activate(fixture.principal, v2.id()));
+        inTx(() -> policySetService.activate(fixture.approver, v2.id()));
         String v1Status = adminJdbc.queryForObject("SELECT status FROM policy_sets WHERE id = ?", String.class, v1.id());
         assertEquals("ARCHIVED", v1Status);
 
@@ -798,7 +803,7 @@ class TrustRailAcceptanceIntegrationTest {
         PolicySetResponse velPolicy = inTx(() -> policySetService.create(
                 fixture.principal,
                 new PolicySetCreateRequest("velocity-controls", Map.of("supplierDailyLimit", 1000))));
-        inTx(() -> policySetService.activate(fixture.principal, velPolicy.id()));
+        inTx(() -> policySetService.activate(fixture.approver, velPolicy.id()));
 
         // Already spent $400 -> requesting $700 totals $1,100 > $1,000 -> REQUIRE_APPROVAL.
         AuthorizationDecisionResponse velocityHit = inTx(() -> decisionService.evaluate(
@@ -812,7 +817,7 @@ class TrustRailAcceptanceIntegrationTest {
         PolicySetResponse normalPolicy = inTx(() -> policySetService.create(
                 fixture.principal,
                 new PolicySetCreateRequest("velocity-controls", Map.of("supplierDailyLimit", 50000))));
-        inTx(() -> policySetService.activate(fixture.principal, normalPolicy.id()));
+        inTx(() -> policySetService.activate(fixture.approver, normalPolicy.id()));
 
         for (int i = 1; i <= 4; i++) {
             int idx = i;
@@ -923,8 +928,9 @@ class TrustRailAcceptanceIntegrationTest {
                 "SELECT revocation_epoch FROM mandates WHERE id = ?", Long.class, fixture.mandateId);
         Long tenantEpoch = adminJdbc.queryForObject(
                 "SELECT revocation_epoch FROM tenants WHERE id = ?", Long.class, fixture.tenantA);
+        // F-27: Single-mandate revocation increments ONLY mandate_epoch (tenant_epoch stays 1).
         assertEquals(2L, mandateEpoch);
-        assertEquals(2L, tenantEpoch);
+        assertEquals(1L, tenantEpoch);
     }
 
     @Test
@@ -953,29 +959,47 @@ class TrustRailAcceptanceIntegrationTest {
                         objectMapper.createObjectNode())));
 
         ExecutionResolutionService resolutionService = new ExecutionResolutionService(
-                appJdbc, auditChainWriter, tenantContext);
-        // Self-approval (caller == secondApproverId) fails with 403.
-        ResponseStatusException selfResolve = assertThrows(ResponseStatusException.class, () ->
-                inTx(() -> resolutionService.resolve(adminA, unk.decisionId(),
-                        new ExecutionResolutionRequest("CONFIRMED_FAILED", "BANK-STMT-001", adminAId))));
-        assertEquals(HttpStatus.FORBIDDEN, selfResolve.getStatusCode());
+                appJdbc, webAuthnService, auditChainWriter, tenantContext);
+        // Original requester cannot even start a resolution challenge for their own UNKNOWN execution (403).
+        ResponseStatusException requesterChallenge = assertThrows(ResponseStatusException.class, () ->
+                inTx(() -> resolutionService.startChallenge(
+                        fixture.principal, unk.decisionId(), "CONFIRMED_FAILED", "BANK-STMT-001")));
+        assertEquals(HttpStatus.FORBIDDEN, requesterChallenge.getStatusCode());
 
-        // Original requester cannot resolve their own UNKNOWN execution (403).
-        ResponseStatusException requesterResolve = assertThrows(ResponseStatusException.class, () ->
-                inTx(() -> resolutionService.resolve(fixture.principal, unk.decisionId(),
-                        new ExecutionResolutionRequest("CONFIRMED_FAILED", "BANK-STMT-001", secondApproverId))));
-        assertEquals(HttpStatus.FORBIDDEN, requesterResolve.getStatusCode());
-
-        // Valid independent dual control resolves UNKNOWN -> EXECUTION_FAILED (releases reservation).
-        Map<String, Object> resolved = inTx(() -> resolutionService.resolve(
+        // Step 1: First approver (adminA) signs passkey assertion -> PENDING_SECOND_APPROVAL (budget NOT released yet).
+        WebAuthnChallengeResponse firstChallenge = inTx(() -> resolutionService.startChallenge(
+                adminA, unk.decisionId(), "CONFIRMED_FAILED", "BANK-STMT-001"));
+        Map<String, Object> step1 = inTx(() -> resolutionService.resolve(
                 adminA, unk.decisionId(),
-                new ExecutionResolutionRequest("CONFIRMED_FAILED", "BANK-STMT-001", secondApproverId)));
+                new ExecutionResolutionRequest("CONFIRMED_FAILED", "BANK-STMT-001",
+                        firstChallenge.challengeId(), objectMapper.createObjectNode())));
+        assertEquals("PENDING_SECOND_APPROVAL", step1.get("status"));
+
+        // Same user trying to complete Step 2 fails with 403!
+        WebAuthnChallengeResponse selfSecondChallenge = inTx(() -> resolutionService.startChallenge(
+                adminA, unk.decisionId(), "CONFIRMED_FAILED", "BANK-STMT-001"));
+        ResponseStatusException selfSecond = assertThrows(ResponseStatusException.class, () ->
+                inTx(() -> resolutionService.resolve(adminA, unk.decisionId(),
+                        new ExecutionResolutionRequest("CONFIRMED_FAILED", "BANK-STMT-001",
+                                selfSecondChallenge.challengeId(), objectMapper.createObjectNode()))));
+        assertEquals(HttpStatus.FORBIDDEN, selfSecond.getStatusCode());
+
+        // Step 2: Distinct second authenticated approver signs passkey assertion -> COMPLETED (EXECUTION_FAILED).
+        TenantActor secondApprover = new TenantActor(fixture.tenantA, secondApproverId, "sub-approver-2", "FINANCE");
+        WebAuthnChallengeResponse secondChallenge = inTx(() -> resolutionService.startChallenge(
+                secondApprover, unk.decisionId(), "CONFIRMED_FAILED", "BANK-STMT-001"));
+        Map<String, Object> resolved = inTx(() -> resolutionService.resolve(
+                secondApprover, unk.decisionId(),
+                new ExecutionResolutionRequest("CONFIRMED_FAILED", "BANK-STMT-001",
+                        secondChallenge.challengeId(), objectMapper.createObjectNode())));
+        assertEquals("COMPLETED", resolved.get("status"));
         assertEquals("EXECUTION_FAILED", resolved.get("requestStatus"));
         assertEquals("FAILED", resolved.get("executionStatus"));
 
         // 2. Emergency Lockdown revokes active mandates, bumps tenant epoch, and blocks new authorizations.
+        GatewayRevocationPushService pushService = new GatewayRevocationPushService(appJdbc, objectMapper, "");
         EmergencyLockdownService lockdownService = new EmergencyLockdownService(
-                appJdbc, auditChainWriter, securityIncidentService, tenantContext);
+                appJdbc, auditChainWriter, securityIncidentService, pushService, tenantContext);
         EmergencyFreezeResponse freeze = inTx(() -> lockdownService.freeze(
                 adminA, new EmergencyFreezeRequest("TENANT", null, null, "Suspected credential leak")));
         assertTrue(freeze.newTenantRevocationEpoch() >= 2L);

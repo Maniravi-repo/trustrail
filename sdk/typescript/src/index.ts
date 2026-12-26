@@ -122,6 +122,7 @@ export function createAgentAssertion(options: AgentAssertionOptions): string {
       iss: options.agentId,
       sub: options.agentId,
       aud: options.audience ?? 'trustrail-api',
+      jti: randomUUID(),
       iat: now,
       exp: now + lifetime,
     }),
