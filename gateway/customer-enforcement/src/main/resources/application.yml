@@ -35,6 +35,16 @@ trustrail:
     ledger-mode: ${GATEWAY_LEDGER_MODE:file}
     ledger-path: ${GATEWAY_LEDGER_PATH:./data/gateway-ledger.json}
     allow-ephemeral-file-ledger: ${GATEWAY_ALLOW_EPHEMERAL_FILE_LEDGER:false}
+    outbox:
+      scheduler-enabled: ${GATEWAY_OUTBOX_SCHEDULER_ENABLED:false}
+      poll-interval-ms: ${GATEWAY_OUTBOX_POLL_INTERVAL_MS:5000}
+      batch-size: ${GATEWAY_OUTBOX_BATCH_SIZE:25}
+    mtls:
+      enabled: ${GATEWAY_OUTBOX_MTLS_ENABLED:false}
+      key-store-path: ${GATEWAY_MTLS_KEY_STORE_PATH:}
+      key-store-password: ${GATEWAY_MTLS_KEY_STORE_PASSWORD:}
+      trust-store-path: ${GATEWAY_MTLS_TRUST_STORE_PATH:}
+      trust-store-password: ${GATEWAY_MTLS_TRUST_STORE_PASSWORD:}
 
 management:
   endpoints:

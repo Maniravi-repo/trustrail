@@ -87,4 +87,17 @@ public class InMemoryConfirmationOutbox implements ConfirmationOutbox {
     public long countPending() {
         return records.values().stream().filter(r -> "PENDING".equals(r.status())).count();
     }
+
+    @Override
+    public long countDeadLetter() {
+        return records.values().stream().filter(r -> "DEAD_LETTER".equals(r.status())).count();
+    }
+
+    @Override
+    public List<GatewayModels.OutboxRecord> listDeadLetter(int limit) {
+        return records.values().stream()
+                .filter(r -> "DEAD_LETTER".equals(r.status()))
+                .limit(Math.min(Math.max(limit, 1), 200))
+                .toList();
+    }
 }

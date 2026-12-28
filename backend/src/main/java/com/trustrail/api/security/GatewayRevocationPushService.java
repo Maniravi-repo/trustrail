@@ -48,15 +48,16 @@ public class GatewayRevocationPushService {
             return 0;
         }
         List<Map<String, Object>> gateways = jdbcTemplate.queryForList("""
-                SELECT id, endpoint_url
+                SELECT id, gateway_id, endpoint_url
                 FROM gateway_instances
                 WHERE tenant_id = ? AND status = 'ACTIVE' AND endpoint_url IS NOT NULL
                 """, tenantId);
         int pushed = 0;
         for (Map<String, Object> gw : gateways) {
             UUID rowId = (UUID) gw.get("id");
+            String gatewayId = String.valueOf(gw.get("gateway_id"));
             String endpoint = String.valueOf(gw.get("endpoint_url")).trim().replaceAll("/+$", "");
-            if (deliver(endpoint, tenantId.toString(), tenantEpoch, mandateId, mandateEpoch)) {
+            if (deliver(endpoint, gatewayId, tenantId.toString(), tenantEpoch, mandateId, mandateEpoch)) {
                 jdbcTemplate.update("""
                         UPDATE gateway_instances
                         SET last_synced_epoch = GREATEST(last_synced_epoch, ?), last_heartbeat_at = now()
@@ -68,13 +69,14 @@ public class GatewayRevocationPushService {
         return pushed;
     }
 
-    boolean deliver(String baseUrl, String tenantId, long tenantEpoch, String mandateId, long mandateEpoch) {
+    boolean deliver(String baseUrl, String gatewayId, String tenantId, long tenantEpoch, String mandateId, long mandateEpoch) {
         try {
             URI uri = URI.create(baseUrl + "/gateway/v1/revocations");
             if (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme())) {
                 return false;
             }
             String json = objectMapper.writeValueAsString(Map.of(
+                    "gatewayId", gatewayId,
                     "tenantId", tenantId,
                     "mandateId", mandateId == null ? "" : mandateId,
                     "tenantEpoch", tenantEpoch,

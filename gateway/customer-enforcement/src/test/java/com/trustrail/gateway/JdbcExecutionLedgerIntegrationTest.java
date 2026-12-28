@@ -323,6 +323,46 @@ class JdbcExecutionLedgerIntegrationTest {
         assertEquals(1, connector.invocationCount());
     }
 
+    @Test
+    void outboxTransitionsToDeadLetterAfterMaxAttemptsAndSurvivesRestartForMonitoring() {
+        JdbcConfirmationOutbox outbox = new JdbcConfirmationOutbox(jdbc);
+        JdbcExecutionLedger ledger = new JdbcExecutionLedger(jdbc, outbox);
+        Instant now = Instant.now();
+        String jti = "dlq-jti-1";
+        GatewayModels.LedgerEntry entry = new GatewayModels.LedgerEntry(
+                jti, "tenant-dlq", "entity-dlq", "mnd-dlq", "sha256:dlq-1",
+                new BigDecimal("100.00"), "USD", "TR-" + jti, "EXECUTING",
+                "sig", "gw-k1", now, now);
+        assertTrue(Boolean.TRUE.equals(tx.execute(s ->
+                ledger.tryReserve(entry, new GatewayModels.SpendingCeilingPolicy(new BigDecimal("10000.00")), now))));
+        tx.executeWithoutResult(s ->
+                ledger.updateOutcomeAndEnqueueConfirm(jti, jti, "SUCCEEDED", "TR-" + jti, true));
+
+        // Lower max_attempts to 2 so test verifies DEAD_LETTER transition quickly.
+        jdbc.update("UPDATE gateway_confirm_outbox SET max_attempts = 2 WHERE jti = ?", jti);
+
+        CloudControlPlaneClient alwaysDown = new CloudControlPlaneClient() {
+            @Override public boolean isEnabled() { return true; }
+            @Override public void consume(String t, String h, String g, String k) { }
+            @Override public void confirm(String d, String r, String s, String k) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Persistent cloud outage");
+            }
+        };
+        OutboxWorker worker = new OutboxWorker(outbox, alwaysDown);
+        assertEquals(0, worker.runOnce(10, now.plusSeconds(1), 1));
+        assertEquals("PENDING", outbox.find(jti).orElseThrow().status());
+        assertEquals(0, worker.runOnce(10, now.plusSeconds(60), 1));
+
+        // Simulate restart: new outbox instance sees DEAD_LETTER record and count.
+        JdbcConfirmationOutbox afterRestart = new JdbcConfirmationOutbox(jdbc);
+        assertEquals(1L, afterRestart.countDeadLetter());
+        assertEquals(0L, afterRestart.countPending());
+        List<GatewayModels.OutboxRecord> dlq = afterRestart.listDeadLetter(10);
+        assertEquals(1, dlq.size());
+        assertEquals(jti, dlq.getFirst().jti());
+        assertEquals("DEAD_LETTER", dlq.getFirst().status());
+    }
+
     private static Map<String, Object> envelope(
             String tenantId, String entityId, String gatewayId, String amount, String invoiceRef) {
         Map<String, Object> action = new LinkedHashMap<>();

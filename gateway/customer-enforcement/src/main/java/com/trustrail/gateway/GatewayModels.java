@@ -92,5 +92,6 @@ public record GatewayModels() {
             BigDecimal tenantDailyCeiling,
             Map<String, Long> tenantEpochs,
             Map<String, Long> mandateEpochs,
-            long pendingOutboxCount) { }
+            long pendingOutboxCount,
+            long deadLetterOutboxCount) { }
 }

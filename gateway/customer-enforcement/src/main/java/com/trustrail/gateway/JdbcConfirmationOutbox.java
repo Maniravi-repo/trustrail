@@ -148,6 +148,26 @@ public class JdbcConfirmationOutbox implements ConfirmationOutbox {
         return count == null ? 0L : count;
     }
 
+    @Override
+    public long countDeadLetter() {
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM gateway_confirm_outbox WHERE status = 'DEAD_LETTER'", Long.class);
+        return count == null ? 0L : count;
+    }
+
+    @Override
+    public List<GatewayModels.OutboxRecord> listDeadLetter(int limit) {
+        return jdbcTemplate.query("""
+                SELECT jti, decision_id, execution_reference, execution_status,
+                       idempotency_key, status, attempts, max_attempts,
+                       next_attempt_at, last_error
+                FROM gateway_confirm_outbox
+                WHERE status = 'DEAD_LETTER'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """, this::mapRow, Math.min(Math.max(limit, 1), 200));
+    }
+
     private GatewayModels.OutboxRecord mapRow(ResultSet rs, int rowNum) throws SQLException {
         return new GatewayModels.OutboxRecord(
                 rs.getString("jti"),

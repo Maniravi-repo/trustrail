@@ -20,16 +20,19 @@ public class GatewayController {
 
     private final DualRootEnforcer enforcer;
     private final ExecutionLedger ledger;
+    private final ConfirmationOutbox outbox;
     private final String authToken;
     private final String revocationAuthToken;
 
     public GatewayController(
             DualRootEnforcer enforcer,
             ExecutionLedger ledger,
+            ConfirmationOutbox outbox,
             @Value("${trustrail.gateway.auth-token:}") String authToken,
             @Value("${trustrail.gateway.revocation-auth-token:}") String revocationAuthToken) {
         this.enforcer = enforcer;
         this.ledger = ledger;
+        this.outbox = outbox;
         this.authToken = authToken;
         this.revocationAuthToken = revocationAuthToken;
     }
@@ -77,7 +80,18 @@ public class GatewayController {
             @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken) {
         requireGatewayAuth(callerToken);
         int sent = enforcer.flushPendingConfirmations();
-        return java.util.Map.of("sent", sent, "pendingRemaining", enforcer.pendingConfirmCount());
+        return java.util.Map.of(
+                "sent", sent,
+                "pendingRemaining", enforcer.pendingConfirmCount(),
+                "deadLetterCount", outbox.countDeadLetter());
+    }
+
+    @GetMapping("/outbox/dead-letter")
+    public java.util.List<GatewayModels.OutboxRecord> listDeadLetters(
+            @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken,
+            @org.springframework.web.bind.annotation.RequestParam(defaultValue = "50") int limit) {
+        requireGatewayAuth(callerToken);
+        return outbox.listDeadLetter(limit);
     }
 
     @GetMapping("/executions/{jti}")

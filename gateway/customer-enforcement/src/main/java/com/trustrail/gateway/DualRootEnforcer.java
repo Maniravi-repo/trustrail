@@ -338,13 +338,15 @@ public class DualRootEnforcer {
         if (request == null || request.tenantId() == null || request.tenantId().isBlank()) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Revocation tenantId is required");
         }
+        if (request.gatewayId() == null || request.gatewayId().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Revocation gatewayId is required");
+        }
         if (expectedTenantId != null && !expectedTenantId.isBlank()
                 && !expectedTenantId.equals(request.tenantId())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "Revocation tenantId does not match pinned gateway tenant");
         }
-        if (request.gatewayId() != null && !request.gatewayId().isBlank()
-                && !gatewayId.equals(request.gatewayId())) {
+        if (!gatewayId.equals(request.gatewayId())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "Revocation gatewayId does not match this gateway");
         }
@@ -377,7 +379,8 @@ public class DualRootEnforcer {
                 ceilingPolicy.tenantDailyCeiling(),
                 ledger.allTenantEpochs(),
                 ledger.allMandateEpochs(),
-                outbox.countPending());
+                outbox.countPending(),
+                outbox.countDeadLetter());
     }
 
     private VerifiedToken verifyCloudToken(String compactJwt) {

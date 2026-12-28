@@ -22,4 +22,8 @@ public interface ConfirmationOutbox {
     Optional<GatewayModels.OutboxRecord> find(String jti);
 
     long countPending();
+
+    long countDeadLetter();
+
+    List<GatewayModels.OutboxRecord> listDeadLetter(int limit);
 }

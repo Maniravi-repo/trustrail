@@ -172,11 +172,21 @@ class DualRootEnforcerTest {
     @Test
     void rejectsUnauthorizedCrossTenantWrongGatewayAndBackwardsRevocationUpdates() {
         // Dedicated revocation token required on GatewayController.
-        GatewayController controller = new GatewayController(enforcer, ledger, "exec-secret", "rev-secret");
+        GatewayController controller = new GatewayController(enforcer, ledger, outbox, "exec-secret", "rev-secret");
         ResponseStatusException reusedExecToken = assertThrows(ResponseStatusException.class, () ->
                 controller.applyRevocation("exec-secret",
                         new GatewayModels.RevocationUpdateRequest(GATEWAY_ID, EXPECTED_TENANT, "mnd-1", 2, 2)));
         assertEquals(HttpStatus.UNAUTHORIZED, reusedExecToken.getStatusCode());
+
+        // Missing/blank gatewayId is now REQUIRED and rejected (422).
+        ResponseStatusException missingGw = assertThrows(ResponseStatusException.class, () ->
+                controller.applyRevocation("rev-secret",
+                        new GatewayModels.RevocationUpdateRequest(null, EXPECTED_TENANT, "mnd-1", 2, 2)));
+        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, missingGw.getStatusCode());
+        ResponseStatusException blankGw = assertThrows(ResponseStatusException.class, () ->
+                controller.applyRevocation("rev-secret",
+                        new GatewayModels.RevocationUpdateRequest("   ", EXPECTED_TENANT, "mnd-1", 2, 2)));
+        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, blankGw.getStatusCode());
 
         // Cross-tenant revocation rejected (403).
         ResponseStatusException crossTenant = assertThrows(ResponseStatusException.class, () ->

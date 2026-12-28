@@ -8,7 +8,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 
+import javax.net.ssl.SSLContext;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -23,26 +26,61 @@ public class HttpCloudControlPlaneClient implements CloudControlPlaneClient {
     private final String tenantId;
     private final String bearerToken;
     private final ObjectMapper objectMapper;
-    private final HttpClient httpClient;
+    private final MtlsSslContextFactory mtlsFactory;
+    private volatile HttpClient httpClient;
+    private volatile SSLContext activeSslContext;
 
+    @Autowired
     public HttpCloudControlPlaneClient(
             ObjectMapper objectMapper,
+            MtlsSslContextFactory mtlsFactory,
             @Value("${trustrail.gateway.cloud-base-url:}") String baseUrl,
             @Value("${trustrail.gateway.expected-tenant-id:}") String tenantId,
-            @Value("${trustrail.gateway.cloud-bearer-token:}") String bearerToken) {
+            @Value("${trustrail.gateway.cloud-bearer-token:}") String bearerToken,
+            @Value("${trustrail.gateway.production-mode:false}") boolean productionMode) {
         this.objectMapper = objectMapper;
+        this.mtlsFactory = mtlsFactory;
         this.tenantId = tenantId == null ? "" : tenantId;
         this.bearerToken = bearerToken == null ? "" : bearerToken;
         if (baseUrl == null || baseUrl.isBlank()) {
             this.baseUri = null;
         } else {
             URI parsed = URI.create(baseUrl.trim().replaceAll("/+$", ""));
-            if (!"https".equalsIgnoreCase(parsed.getScheme()) && !"http".equalsIgnoreCase(parsed.getScheme())) {
+            String scheme = parsed.getScheme();
+            if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) {
                 throw new IllegalArgumentException("trustrail.gateway.cloud-base-url must use http or https");
+            }
+            if (productionMode && !"https".equalsIgnoreCase(scheme)) {
+                throw new IllegalStateException("Production gateway requires https:// cloud-base-url");
             }
             this.baseUri = parsed;
         }
-        this.httpClient = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+        SSLContext ctx = mtlsFactory == null ? null : mtlsFactory.currentContext();
+        this.activeSslContext = ctx;
+        this.httpClient = buildClient(ctx);
+    }
+
+    private HttpClient clientForCurrentCert() {
+        if (mtlsFactory != null && mtlsFactory.isEnabled()) {
+            SSLContext latest = mtlsFactory.currentContext();
+            if (latest != activeSslContext) {
+                synchronized (this) {
+                    if (latest != activeSslContext) {
+                        activeSslContext = latest;
+                        httpClient = buildClient(latest);
+                    }
+                }
+            }
+        }
+        return httpClient;
+    }
+
+    private static HttpClient buildClient(SSLContext sslContext) {
+        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(TIMEOUT);
+        if (sslContext != null) {
+            builder.sslContext(sslContext);
+        }
+        return builder.build();
     }
 
     @Override
@@ -86,7 +124,7 @@ public class HttpCloudControlPlaneClient implements CloudControlPlaneClient {
                     .header("Idempotency-Key", idempotencyKey)
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = clientForCurrentCert().send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 409) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT,
                         "TrustRail Cloud rejected execution state at " + path);
