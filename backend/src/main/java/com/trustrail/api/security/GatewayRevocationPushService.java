@@ -13,6 +13,7 @@ import java.util.UUID;
 import javax.net.ssl.SSLContext;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.trustrail.api.authorization.DecisionSigner;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -171,6 +172,88 @@ public class GatewayRevocationPushService {
             return false;
         } catch (Exception exception) {
             LOGGER.warn("Gateway revocation push failed for {}: {}", baseUrl, exception.getMessage());
+            return false;
+        }
+    }
+
+    public static String canonicalBeneficiaryUpdateInput(
+            String gatewayId, String tenantId, String supplierId, String bankAccountId,
+            String accountFingerprint, int accountVersion, String status, long updatedAtEpochSeconds) {
+        return "TRUSTRAIL:BENEFICIARY:V1:" + gatewayId + ":" + tenantId + ":" + supplierId + ":"
+                + bankAccountId + ":" + accountFingerprint + ":" + accountVersion + ":"
+                + status + ":" + updatedAtEpochSeconds;
+    }
+
+    public int pushBeneficiaryUpdate(
+            UUID tenantId, UUID supplierId, UUID bankAccountId,
+            String accountFingerprint, int accountVersion, String status,
+            java.time.Instant updatedAt, DecisionSigner signer) {
+        if (gatewayAuthToken.isBlank() || signer == null || jdbcTemplate == null) {
+            return 0;
+        }
+        List<Map<String, Object>> gateways = jdbcTemplate.queryForList("""
+                SELECT gateway_id, endpoint_url
+                FROM gateway_instances
+                WHERE tenant_id = ? AND status = 'ACTIVE' AND endpoint_url IS NOT NULL
+                """, tenantId);
+        int pushed = 0;
+        long epochSeconds = updatedAt == null ? java.time.Instant.now().getEpochSecond() : updatedAt.getEpochSecond();
+        for (Map<String, Object> gw : gateways) {
+            String gatewayId = String.valueOf(gw.get("gateway_id"));
+            String endpoint = String.valueOf(gw.get("endpoint_url")).trim().replaceAll("/+$", "");
+            if (deliverBeneficiaryUpdate(endpoint, gatewayId, tenantId.toString(), supplierId.toString(),
+                    bankAccountId.toString(), accountFingerprint, accountVersion, status, epochSeconds, signer)) {
+                pushed++;
+            }
+        }
+        return pushed;
+    }
+
+    boolean deliverBeneficiaryUpdate(
+            String baseUrl, String gatewayId, String tenantId, String supplierId,
+            String bankAccountId, String accountFingerprint, int accountVersion,
+            String status, long updatedAtEpochSeconds, DecisionSigner signer) {
+        try {
+            if (baseUrl == null || baseUrl.isBlank() || gatewayId == null || gatewayId.isBlank() || signer == null) {
+                return false;
+            }
+            String trimmedGw = gatewayId.trim();
+            String canonical = canonicalBeneficiaryUpdateInput(
+                    trimmedGw, tenantId, supplierId, bankAccountId,
+                    accountFingerprint, accountVersion, status, updatedAtEpochSeconds);
+            String signature = signer.sign(canonical.getBytes(StandardCharsets.UTF_8));
+            URI validatedBase = endpointValidator.validateAndNormalize(baseUrl);
+            URI uri = URI.create(validatedBase.toString().replaceAll("/+$", "") + "/gateway/v1/beneficiaries");
+            Map<String, Object> payload = new java.util.LinkedHashMap<>();
+            payload.put("gatewayId", trimmedGw);
+            payload.put("tenantId", tenantId);
+            payload.put("supplierId", supplierId);
+            payload.put("bankAccountId", bankAccountId);
+            payload.put("accountFingerprint", accountFingerprint);
+            payload.put("accountVersion", accountVersion);
+            payload.put("status", status);
+            payload.put("updatedAtEpochSeconds", updatedAtEpochSeconds);
+            payload.put("keyId", signer.keyId());
+            payload.put("signature", signature);
+            String json = objectMapper.writeValueAsString(payload);
+            HttpRequest request = HttpRequest.newBuilder(uri)
+                    .timeout(TIMEOUT)
+                    .header("Content-Type", "application/json")
+                    .header("X-Revocation-Auth", gatewayAuthToken)
+                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<Void> response = clientForGateway(trimmedGw)
+                    .send(request, HttpResponse.BodyHandlers.discarding());
+            return response.statusCode() >= 200 && response.statusCode() < 300;
+        } catch (IllegalArgumentException exception) {
+            LOGGER.warn("Gateway beneficiary push rejected endpoint {}: {}", baseUrl, exception.getMessage());
+            return false;
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            LOGGER.warn("Gateway beneficiary push interrupted for {}", baseUrl);
+            return false;
+        } catch (Exception exception) {
+            LOGGER.warn("Gateway beneficiary push failed for {}: {}", baseUrl, exception.getMessage());
             return false;
         }
     }

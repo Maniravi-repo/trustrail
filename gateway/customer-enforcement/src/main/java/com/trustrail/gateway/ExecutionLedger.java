@@ -44,6 +44,16 @@ public interface ExecutionLedger {
 
     Map<String, Long> allMandateEpochs();
 
+    default void recordBeneficiaryState(String tenantId, GatewayModels.BeneficiaryState state) { }
+
+    default Optional<GatewayModels.BeneficiaryState> findBeneficiaryState(String tenantId, String bankAccountId) {
+        return Optional.empty();
+    }
+
+    default Map<String, GatewayModels.BeneficiaryState> allBeneficiaryStates(String tenantId) {
+        return Map.of();
+    }
+
     Optional<GatewayModels.LedgerEntry> find(String jti);
 
     Collection<GatewayModels.LedgerEntry> allEntries();

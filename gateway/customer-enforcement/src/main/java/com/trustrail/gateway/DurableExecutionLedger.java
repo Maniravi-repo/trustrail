@@ -45,6 +45,7 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
     private final Map<String, GatewayModels.LedgerEntry> entries = new ConcurrentHashMap<>();
     private final Map<String, Long> tenantEpochFloors = new ConcurrentHashMap<>();
     private final Map<String, Long> mandateEpochFloors = new ConcurrentHashMap<>();
+    private final Map<String, GatewayModels.BeneficiaryState> beneficiaryStates = new ConcurrentHashMap<>();
 
     @Autowired
     public DurableExecutionLedger(
@@ -196,6 +197,45 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
     }
 
     @Override
+    public synchronized void recordBeneficiaryState(String tenantId, GatewayModels.BeneficiaryState state) {
+        String key = beneficiaryKey(tenantId, state.bankAccountId());
+        GatewayModels.BeneficiaryState existing = beneficiaryStates.get(key);
+        if (existing != null) {
+            if ("REVOKED".equals(existing.status()) && !"REVOKED".equals(state.status())) {
+                throw new IllegalStateException("Cannot revert a REVOKED beneficiary bank account");
+            }
+            if (state.accountVersion() < existing.accountVersion()) {
+                throw new IllegalStateException("Stale beneficiary accountVersion rejected (cannot roll back)");
+            }
+        }
+        Map<String, GatewayModels.BeneficiaryState> next = new HashMap<>(beneficiaryStates);
+        next.put(key, state);
+        persistSnapshot(entries, tenantEpochFloors, mandateEpochFloors, next);
+        beneficiaryStates.put(key, state);
+    }
+
+    @Override
+    public Optional<GatewayModels.BeneficiaryState> findBeneficiaryState(String tenantId, String bankAccountId) {
+        return Optional.ofNullable(beneficiaryStates.get(beneficiaryKey(tenantId, bankAccountId)));
+    }
+
+    @Override
+    public Map<String, GatewayModels.BeneficiaryState> allBeneficiaryStates(String tenantId) {
+        String prefix = tenantId + ":";
+        Map<String, GatewayModels.BeneficiaryState> out = new java.util.LinkedHashMap<>();
+        beneficiaryStates.forEach((k, v) -> {
+            if (k.startsWith(prefix)) {
+                out.put(v.bankAccountId(), v);
+            }
+        });
+        return Map.copyOf(out);
+    }
+
+    private static String beneficiaryKey(String tenantId, String bankAccountId) {
+        return tenantId + ":" + bankAccountId;
+    }
+
+    @Override
     public Optional<GatewayModels.LedgerEntry> find(String jti) {
         return Optional.ofNullable(entries.get(jti));
     }
@@ -248,6 +288,11 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
                         snapshot.get("mandateEpochs"), new TypeReference<>() { });
                 mandateEpochFloors.putAll(loaded);
             }
+            if (snapshot.containsKey("beneficiaryStates")) {
+                Map<String, GatewayModels.BeneficiaryState> loaded = objectMapper.convertValue(
+                        snapshot.get("beneficiaryStates"), new TypeReference<>() { });
+                beneficiaryStates.putAll(loaded);
+            }
         } catch (IOException exception) {
             releaseSilently();
             throw new IllegalStateException("Failed to load durable gateway ledger", exception);
@@ -266,6 +311,14 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
             Map<String, GatewayModels.LedgerEntry> snapshotEntries,
             Map<String, Long> snapshotTenantEpochs,
             Map<String, Long> snapshotMandateEpochs) {
+        persistSnapshot(snapshotEntries, snapshotTenantEpochs, snapshotMandateEpochs, beneficiaryStates);
+    }
+
+    private void persistSnapshot(
+            Map<String, GatewayModels.LedgerEntry> snapshotEntries,
+            Map<String, Long> snapshotTenantEpochs,
+            Map<String, Long> snapshotMandateEpochs,
+            Map<String, GatewayModels.BeneficiaryState> snapshotBeneficiaries) {
         Path temp = null;
         try {
             Path parent = ledgerPath.toAbsolutePath().getParent();
@@ -276,7 +329,8 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
             Map<String, Object> snapshot = Map.of(
                     "entries", snapshotEntries,
                     "tenantEpochs", snapshotTenantEpochs,
-                    "mandateEpochs", snapshotMandateEpochs);
+                    "mandateEpochs", snapshotMandateEpochs,
+                    "beneficiaryStates", snapshotBeneficiaries);
             byte[] bytes = objectMapper.writeValueAsBytes(snapshot);
             try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
                 channel.write(java.nio.ByteBuffer.wrap(bytes));

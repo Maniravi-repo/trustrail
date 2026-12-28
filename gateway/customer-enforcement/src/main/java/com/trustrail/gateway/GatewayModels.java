@@ -30,6 +30,27 @@ public record GatewayModels() {
         }
     }
 
+    @JsonIgnoreProperties(ignoreUnknown = false)
+    public record BeneficiaryStatusUpdateRequest(
+            String gatewayId,
+            String tenantId,
+            String supplierId,
+            String bankAccountId,
+            String accountFingerprint,
+            int accountVersion,
+            String status,
+            long updatedAtEpochSeconds,
+            String keyId,
+            String signature) { }
+
+    public record BeneficiaryState(
+            String supplierId,
+            String bankAccountId,
+            String accountFingerprint,
+            int accountVersion,
+            String status,
+            long updatedAtEpochSeconds) { }
+
     /**
      * Explicit hierarchical daily spending ceiling policy across three scopes:
      * GLOBAL (entire gateway), ENTITY (legal entity / BU), and TENANT.
