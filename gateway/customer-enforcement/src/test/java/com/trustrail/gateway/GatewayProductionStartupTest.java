@@ -64,6 +64,11 @@ class GatewayProductionStartupTest {
         }
 
         @Bean
+        com.fasterxml.jackson.databind.ObjectMapper objectMapper() {
+            return new com.fasterxml.jackson.databind.ObjectMapper();
+        }
+
+        @Bean
         OutboxWorker outboxWorker(ConfirmationOutbox outbox, CloudControlPlaneClient cloud) {
             return new OutboxWorker(outbox, cloud);
         }
@@ -306,6 +311,7 @@ class GatewayProductionStartupTest {
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", props));
         ctx.register(StubOutboxConfig.class, MtlsSslContextFactory.class,
+                DeadLetterAlertDispatcher.class,
                 GatewayProductionConfigValidator.class, OutboxScheduler.class);
         if (extra != null && extra.length > 0) {
             ctx.register(extra);

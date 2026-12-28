@@ -44,6 +44,9 @@ trustrail:
       scheduler-enabled: ${GATEWAY_OUTBOX_SCHEDULER_ENABLED:false}
       poll-interval-ms: ${GATEWAY_OUTBOX_POLL_INTERVAL_MS:5000}
       batch-size: ${GATEWAY_OUTBOX_BATCH_SIZE:25}
+      alert-webhook-url: ${GATEWAY_OUTBOX_ALERT_WEBHOOK_URL:}
+      alert-webhook-secret: ${GATEWAY_OUTBOX_ALERT_WEBHOOK_SECRET:}
+      alert-cooldown-seconds: ${GATEWAY_OUTBOX_ALERT_COOLDOWN_SECONDS:300}
     mtls:
       enabled: ${GATEWAY_MTLS_ENABLED:${GATEWAY_OUTBOX_MTLS_ENABLED:false}}
       crl-path: ${GATEWAY_MTLS_CRL_PATH:}
