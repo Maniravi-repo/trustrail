@@ -385,8 +385,9 @@ class JdbcExecutionLedgerIntegrationTest {
         }
 
         // Controlled manual recovery requeues DEAD_LETTER -> PENDING preserving original idempotency key.
-        assertTrue(afterRestart.requeueDeadLetter(jti, "oncall-ops", "INC-42 cloud back online", now.plusSeconds(120)));
-        assertFalse(afterRestart.requeueDeadLetter(jti, "oncall-ops", "duplicate requeue", now.plusSeconds(121)));
+        Instant requeueAt = Instant.now().minusSeconds(1);
+        assertTrue(afterRestart.requeueDeadLetter(jti, "oncall-ops", "INC-42 cloud back online", requeueAt));
+        assertFalse(afterRestart.requeueDeadLetter(jti, "oncall-ops", "duplicate requeue", requeueAt.plusSeconds(1)));
         GatewayModels.OutboxRecord requeued = afterRestart.find(jti).orElseThrow();
         assertEquals("PENDING", requeued.status());
         assertEquals(0, requeued.attempts());
