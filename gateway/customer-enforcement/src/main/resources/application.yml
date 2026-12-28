@@ -41,6 +41,11 @@ trustrail:
         base-url: ${GATEWAY_FINANCE_CONNECTOR_HTTP_BASE_URL:}
         bearer-token: ${GATEWAY_FINANCE_CONNECTOR_HTTP_BEARER_TOKEN:}
         trusted-public-key-x509-base64: ${GATEWAY_FINANCE_CONNECTOR_TRUSTED_PUBLIC_KEY_X509_BASE64:}
+      stripe:
+        base-url: ${GATEWAY_FINANCE_CONNECTOR_STRIPE_BASE_URL:https://api.stripe.com}
+        secret-key: ${GATEWAY_FINANCE_CONNECTOR_STRIPE_SECRET_KEY:}
+        allow-live-keys: ${GATEWAY_FINANCE_CONNECTOR_STRIPE_ALLOW_LIVE_KEYS:false}
+        trusted-public-key-x509-base64: ${GATEWAY_FINANCE_CONNECTOR_STRIPE_TRUSTED_PUBLIC_KEY_X509_BASE64:}
     signing:
       provider: ${GATEWAY_SIGNING_PROVIDER:env}
       require-hardware-backed: ${GATEWAY_SIGNING_REQUIRE_HARDWARE_BACKED:false}
