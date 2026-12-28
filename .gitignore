@@ -7,6 +7,7 @@
 
 # Local runtime & secrets
 **/data/
+infra/e2e-sandbox/generated/
 .env
 .env.*
 *.pem

@@ -1,0 +1,79 @@
+# End-to-End mTLS Sandbox (Postgres + Mock Bank + Mock KMS + Customer Enforcement Gateway)
+# Prerequisites:
+#   1. Run ./generate-certs.ps1 (Windows) or ./generate-certs.sh (Linux/macOS)
+#   2. Export GATEWAY_SIGNING_KMS_HTTP_PUBLIC_KEY_X509_BASE64 (printed by mock-services /kms/public-key)
+#   3. docker compose --env-file infra/e2e-sandbox/generated/.env.sandbox -f infra/e2e-sandbox/compose.yaml up --build
+services:
+  postgres-gateway:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: trustrail_gateway
+      POSTGRES_PASSWORD: ${GATEWAY_DB_PASSWORD:-trustrail_gw_sandbox_only}
+      POSTGRES_DB: trustrail_gateway
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trustrail_gateway -d trustrail_gateway"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mock-services:
+    image: node:22-alpine
+    command: ["node", "/app/mock-services.mjs"]
+    environment:
+      SANDBOX_CERTS_DIR: /certs
+      MOCK_BANK_PORT: "8443"
+      MOCK_KMS_PORT: "8444"
+      SANDBOX_DLQ_WEBHOOK_SECRET: ${SANDBOX_DLQ_WEBHOOK_SECRET:-sandbox-dlq-hmac-secret}
+    volumes:
+      - ./mock-services.mjs:/app/mock-services.mjs:ro
+      - ./generated:/certs:ro
+    ports:
+      - "8443:8443"
+      - "8444:8444"
+
+  gateway:
+    build: ../../gateway/customer-enforcement
+    depends_on:
+      postgres-gateway:
+        condition: service_healthy
+      mock-services:
+        condition: service_started
+    environment:
+      GATEWAY_PORT: 8090
+      GATEWAY_ID: trustrail-local-integration
+      GATEWAY_PRODUCTION_MODE: "false"
+      GATEWAY_LEDGER_MODE: postgres
+      GATEWAY_OUTBOX_SCHEDULER_ENABLED: "true"
+      GATEWAY_OUTBOX_ALERT_WEBHOOK_URL: https://mock-bank:8443/alerts/dlq
+      GATEWAY_OUTBOX_ALERT_WEBHOOK_SECRET: ${SANDBOX_DLQ_WEBHOOK_SECRET:-sandbox-dlq-hmac-secret}
+      GATEWAY_AUTH_TOKEN: ${GATEWAY_AUTH_TOKEN:-sandbox-exec-token-change-me}
+      GATEWAY_REVOCATION_AUTH_TOKEN: ${GATEWAY_REVOCATION_AUTH_TOKEN:-sandbox-rev-token-change-me}
+      GATEWAY_MTLS_ENABLED: "true"
+      GATEWAY_MTLS_KEY_STORE_PATH: /certs/gateway-client.p12
+      GATEWAY_MTLS_KEY_STORE_PASSWORD: ${GATEWAY_MTLS_PASSWORD:-sandbox-only-changeit}
+      GATEWAY_MTLS_TRUST_STORE_PATH: /certs/truststore.p12
+      GATEWAY_MTLS_TRUST_STORE_PASSWORD: ${GATEWAY_MTLS_PASSWORD:-sandbox-only-changeit}
+      GATEWAY_FINANCE_CONNECTOR_MODE: http
+      GATEWAY_FINANCE_CONNECTOR_HTTP_BASE_URL: https://mock-bank:8443
+      GATEWAY_FINANCE_CONNECTOR_HTTP_BEARER_TOKEN: ${SANDBOX_BANK_TOKEN:-sandbox-bank-token}
+      GATEWAY_SIGNING_PROVIDER: kms-http
+      GATEWAY_SIGNING_REQUIRE_HARDWARE_BACKED: "true"
+      GATEWAY_SIGNING_KMS_HTTP_SIGN_URL: https://mock-kms:8444/kms/sign
+      GATEWAY_SIGNING_KMS_HTTP_BEARER_TOKEN: ${SANDBOX_KMS_TOKEN:-sandbox-kms-token}
+      GATEWAY_SIGNING_KMS_HTTP_KEY_ID: sandbox-kms-ed25519-1
+      GATEWAY_SIGNING_KMS_HTTP_PUBLIC_KEY_X509_BASE64: ${GATEWAY_SIGNING_KMS_HTTP_PUBLIC_KEY_X509_BASE64:-}
+      SERVER_SSL_ENABLED: "true"
+      SERVER_SSL_CLIENT_AUTH: need
+      SERVER_SSL_KEY_STORE: file:/certs/gateway-tls.p12
+      SERVER_SSL_KEY_STORE_TYPE: PKCS12
+      SERVER_SSL_KEY_STORE_PASSWORD: ${GATEWAY_TLS_PASSWORD:-sandbox-only-changeit}
+      SERVER_SSL_TRUST_STORE: file:/certs/truststore.p12
+      SERVER_SSL_TRUST_STORE_TYPE: PKCS12
+      SERVER_SSL_TRUST_STORE_PASSWORD: ${GATEWAY_TLS_PASSWORD:-sandbox-only-changeit}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres-gateway:5432/trustrail_gateway
+      SPRING_DATASOURCE_USERNAME: trustrail_gateway
+      SPRING_DATASOURCE_PASSWORD: ${GATEWAY_DB_PASSWORD:-trustrail_gw_sandbox_only}
+    volumes:
+      - ./generated:/certs:ro
+    ports:
+      - "8090:8090"

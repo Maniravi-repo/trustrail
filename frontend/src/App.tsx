@@ -24,9 +24,11 @@ import {
   IconPlay,
   IconReceipt,
   IconRefresh,
+  IconServer,
   IconShield,
   IconSliders,
 } from './components/Icons';
+import { GatewayOpsView } from './components/GatewayOpsView';
 import { LoginView } from './components/LoginView';
 import { MandatesView } from './components/MandatesView';
 import { OverviewView, type ConsoleTab, type DemoPreset } from './components/OverviewView';
@@ -63,6 +65,10 @@ const TAB_TITLES: Record<ConsoleTab, { title: string; sub: string }> = {
   security: {
     title: 'Security & Reconciliation',
     sub: 'Emergency lockdown, gateways, business obligations, bank-feed health, and alerts.',
+  },
+  'gateway-ops': {
+    title: 'Gateway Ops & Recovery',
+    sub: 'Live dual-root status, monotonic revocation floors, uncertain payments, and audited DLQ requeue.',
   },
   audit: {
     title: 'Audit & Receipts',
@@ -226,6 +232,9 @@ export default function App() {
               <span className="nav-item-main"><IconAlert size={16} /> Security</span>
               <span className={`nav-count ${openIncidentsCount > 0 ? 'alert' : ''}`}>{openIncidentsCount}</span>
             </button>
+            <button type="button" className={`nav-item ${tab === 'gateway-ops' ? 'active' : ''}`} onClick={() => setTab('gateway-ops')}>
+              <span className="nav-item-main"><IconServer size={16} /> Gateway Ops</span>
+            </button>
             <button type="button" className={`nav-item ${tab === 'audit' ? 'active' : ''}`} onClick={() => setTab('audit')}>
               <span className="nav-item-main"><IconReceipt size={16} /> Audit &amp; Receipts</span>
               <span className="nav-count">{auditEvents.length}</span>
@@ -354,6 +363,10 @@ export default function App() {
               onRefresh={refreshAll}
               onUnauthorized={handleUnauthorized}
             />
+          )}
+
+          {tab === 'gateway-ops' && (
+            <GatewayOpsView defaultOperatorId={session.username} />
           )}
 
           {tab === 'audit' && (
