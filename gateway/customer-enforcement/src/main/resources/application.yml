@@ -46,6 +46,13 @@ trustrail:
         secret-key: ${GATEWAY_FINANCE_CONNECTOR_STRIPE_SECRET_KEY:}
         allow-live-keys: ${GATEWAY_FINANCE_CONNECTOR_STRIPE_ALLOW_LIVE_KEYS:false}
         trusted-public-key-x509-base64: ${GATEWAY_FINANCE_CONNECTOR_STRIPE_TRUSTED_PUBLIC_KEY_X509_BASE64:}
+      razorpayx:
+        base-url: ${GATEWAY_FINANCE_CONNECTOR_RAZORPAYX_BASE_URL:https://api.razorpay.com}
+        key-id: ${GATEWAY_FINANCE_CONNECTOR_RAZORPAYX_KEY_ID:}
+        key-secret: ${GATEWAY_FINANCE_CONNECTOR_RAZORPAYX_KEY_SECRET:}
+        account-number: ${GATEWAY_FINANCE_CONNECTOR_RAZORPAYX_ACCOUNT_NUMBER:}
+        allow-live-keys: ${GATEWAY_FINANCE_CONNECTOR_RAZORPAYX_ALLOW_LIVE_KEYS:false}
+        trusted-public-key-x509-base64: ${GATEWAY_FINANCE_CONNECTOR_RAZORPAYX_TRUSTED_PUBLIC_KEY_X509_BASE64:}
     signing:
       provider: ${GATEWAY_SIGNING_PROVIDER:env}
       require-hardware-backed: ${GATEWAY_SIGNING_REQUIRE_HARDWARE_BACKED:false}
