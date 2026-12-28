@@ -83,6 +83,11 @@ public record GatewayModels() {
             Instant nextAttemptAt,
             String lastError) { }
 
+    @JsonIgnoreProperties(ignoreUnknown = false)
+    public record RequeueDeadLetterRequest(
+            String operatorId,
+            String reason) { }
+
     public record GatewayStatusResponse(
             String gatewayId,
             String localKeyId,

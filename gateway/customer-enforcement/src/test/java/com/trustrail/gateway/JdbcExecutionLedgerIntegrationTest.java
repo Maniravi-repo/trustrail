@@ -383,6 +383,29 @@ class JdbcExecutionLedgerIntegrationTest {
         } finally {
             logger.detachAppender(appender);
         }
+
+        // Controlled manual recovery requeues DEAD_LETTER -> PENDING preserving original idempotency key.
+        assertTrue(afterRestart.requeueDeadLetter(jti, "oncall-ops", "INC-42 cloud back online", now.plusSeconds(120)));
+        assertFalse(afterRestart.requeueDeadLetter(jti, "oncall-ops", "duplicate requeue", now.plusSeconds(121)));
+        GatewayModels.OutboxRecord requeued = afterRestart.find(jti).orElseThrow();
+        assertEquals("PENDING", requeued.status());
+        assertEquals(0, requeued.attempts());
+        assertEquals("gw-cnf-" + jti + "-SUCCEEDED", requeued.idempotencyKey());
+        assertTrue(requeued.lastError().contains("oncall-ops"));
+
+        // Recovered cloud delivers confirmation cleanly on next scheduler tick.
+        AtomicInteger confirmCalls = new AtomicInteger();
+        CloudControlPlaneClient recovered = new CloudControlPlaneClient() {
+            @Override public boolean isEnabled() { return true; }
+            @Override public void consume(String t, String h, String g, String k) { }
+            @Override public void confirm(String d, String r, String s, String k) {
+                confirmCalls.incrementAndGet();
+            }
+        };
+        new OutboxScheduler(new OutboxWorker(afterRestart, recovered), afterRestart, 10).tick();
+        assertEquals(1, confirmCalls.get());
+        assertEquals("SENT", afterRestart.find(jti).orElseThrow().status());
+        assertFalse(afterRestart.requeueDeadLetter(jti, "oncall-ops", "cannot requeue SENT", now.plusSeconds(130)));
     }
 
     private static Map<String, Object> envelope(

@@ -100,4 +100,20 @@ public class InMemoryConfirmationOutbox implements ConfirmationOutbox {
                 .limit(Math.min(Math.max(limit, 1), 200))
                 .toList();
     }
+
+    @Override
+    public synchronized boolean requeueDeadLetter(String jti, String operatorId, String reason, Instant now) {
+        GatewayModels.OutboxRecord rec = records.get(jti);
+        if (rec == null || !"DEAD_LETTER".equals(rec.status())) {
+            return false;
+        }
+        String note = "REQUEUED by " + operatorId.trim() + ": " + reason.trim();
+        if (note.length() > 1000) {
+            note = note.substring(0, 1000);
+        }
+        records.put(jti, new GatewayModels.OutboxRecord(
+                rec.jti(), rec.decisionId(), rec.executionReference(), rec.executionStatus(),
+                rec.idempotencyKey(), "PENDING", 0, rec.maxAttempts(), now, note));
+        return true;
+    }
 }

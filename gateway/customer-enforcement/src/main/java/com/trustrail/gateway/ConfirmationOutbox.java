@@ -26,4 +26,11 @@ public interface ConfirmationOutbox {
     long countDeadLetter();
 
     List<GatewayModels.OutboxRecord> listDeadLetter(int limit);
+
+    /**
+     * Controlled manual recovery: transitions a DEAD_LETTER confirmation record
+     * back to PENDING (preserving its original idempotency key) so the scheduler
+     * retries cloud confirmation ONLY. Never re-executes a downstream payment.
+     */
+    boolean requeueDeadLetter(String jti, String operatorId, String reason, Instant now);
 }

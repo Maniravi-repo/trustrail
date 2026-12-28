@@ -168,6 +168,22 @@ public class JdbcConfirmationOutbox implements ConfirmationOutbox {
                 """, this::mapRow, Math.min(Math.max(limit, 1), 200));
     }
 
+    @Override
+    @Transactional
+    public boolean requeueDeadLetter(String jti, String operatorId, String reason, Instant now) {
+        Timestamp ts = Timestamp.from(now);
+        String note = "REQUEUED by " + operatorId.trim() + ": " + reason.trim();
+        if (note.length() > 1000) {
+            note = note.substring(0, 1000);
+        }
+        int updated = jdbcTemplate.update("""
+                UPDATE gateway_confirm_outbox
+                SET status = 'PENDING', attempts = 0, next_attempt_at = ?, last_error = ?, updated_at = ?
+                WHERE jti = ? AND status = 'DEAD_LETTER'
+                """, ts, note, ts, jti);
+        return updated == 1;
+    }
+
     private GatewayModels.OutboxRecord mapRow(ResultSet rs, int rowNum) throws SQLException {
         return new GatewayModels.OutboxRecord(
                 rs.getString("jti"),

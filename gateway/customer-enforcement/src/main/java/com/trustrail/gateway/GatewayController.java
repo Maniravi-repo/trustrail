@@ -94,6 +94,45 @@ public class GatewayController {
         return outbox.listDeadLetter(limit);
     }
 
+    @PostMapping("/outbox/dead-letter/{jti}/requeue")
+    public GatewayModels.OutboxRecord requeueDeadLetter(
+            @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken,
+            @PathVariable String jti,
+            @RequestBody GatewayModels.RequeueDeadLetterRequest request) {
+        requireGatewayAuth(callerToken);
+        if (request == null || request.operatorId() == null || request.operatorId().isBlank()
+                || request.reason() == null || request.reason().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "operatorId and reason are required to requeue a dead-letter confirmation");
+        }
+        GatewayModels.OutboxRecord existing = outbox.find(jti)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Outbox record not found"));
+        if (!"DEAD_LETTER".equals(existing.status())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Only DEAD_LETTER outbox records may be requeued (current status=" + existing.status() + ")");
+        }
+        if (!outbox.requeueDeadLetter(jti, request.operatorId(), request.reason(), java.time.Instant.now())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Outbox record is no longer DEAD_LETTER");
+        }
+        return outbox.find(jti)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Outbox record not found"));
+    }
+
+    @GetMapping("/executions/uncertain")
+    public java.util.List<GatewayModels.LedgerEntry> listUncertainExecutions(
+            @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken,
+            @org.springframework.web.bind.annotation.RequestParam(defaultValue = "50") int limit) {
+        requireGatewayAuth(callerToken);
+        int bounded = Math.min(Math.max(limit, 1), 200);
+        return ledger.allEntries().stream()
+                .filter(e -> "UNKNOWN".equals(e.status())
+                        || "EXECUTING".equals(e.status())
+                        || "CONSUMED".equals(e.status()))
+                .sorted(java.util.Comparator.comparing(GatewayModels.LedgerEntry::updatedAt))
+                .limit(bounded)
+                .toList();
+    }
+
     @GetMapping("/executions/{jti}")
     public GatewayModels.LedgerEntry get(
             @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken,
