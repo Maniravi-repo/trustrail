@@ -11,6 +11,7 @@ import java.util.UUID;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.trustrail.api.authorization.DecisionSigner;
+import com.trustrail.api.authorization.TenantDecisionSignerResolver;
 import com.trustrail.api.security.TenantActor;
 import com.trustrail.api.security.TenantContext;
 import org.springframework.http.HttpStatus;
@@ -28,7 +29,7 @@ import org.springframework.web.server.ResponseStatusException;
 public class AuditCheckpointService {
 
     private final JdbcTemplate jdbcTemplate;
-    private final DecisionSigner signer;
+    private final TenantDecisionSignerResolver signerResolver;
     private final TenantContext tenantContext;
     private final ObjectMapper objectMapper;
 
@@ -37,8 +38,17 @@ public class AuditCheckpointService {
             DecisionSigner signer,
             TenantContext tenantContext,
             ObjectMapper objectMapper) {
+        this(jdbcTemplate, TenantDecisionSignerResolver.single(signer), tenantContext, objectMapper);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AuditCheckpointService(
+            JdbcTemplate jdbcTemplate,
+            TenantDecisionSignerResolver signerResolver,
+            TenantContext tenantContext,
+            ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
-        this.signer = signer;
+        this.signerResolver = signerResolver;
         this.tenantContext = tenantContext;
         this.objectMapper = objectMapper;
     }
@@ -84,14 +94,15 @@ public class AuditCheckpointService {
         } catch (JsonProcessingException exception) {
             throw new IllegalStateException("Could not serialize audit checkpoint", exception);
         }
-        String signature = signer.sign(payloadJson.getBytes(StandardCharsets.UTF_8));
+        DecisionSigner tenantSigner = signerResolver.resolveForTenant(actor.tenantId());
+        String signature = tenantSigner.sign(payloadJson.getBytes(StandardCharsets.UTF_8));
         UUID id = jdbcTemplate.queryForObject("""
                 INSERT INTO audit_checkpoints (
                     tenant_id, chain_seq, event_hash, checkpoint_payload, signature, key_id, created_by
                 ) VALUES (?, ?, ?, CAST(? AS jsonb), ?, ?, ?)
                 RETURNING id
                 """, UUID.class, actor.tenantId(), chainSeq, eventHash, payloadJson,
-                signature, signer.keyId(), actor.userId());
+                signature, tenantSigner.keyId(), actor.userId());
 
         return Map.of(
                 "id", id,
@@ -99,7 +110,7 @@ public class AuditCheckpointService {
                 "eventHash", eventHash,
                 "payload", payload,
                 "signature", signature,
-                "keyId", signer.keyId(),
+                "keyId", tenantSigner.keyId(),
                 "createdAt", createdAt);
     }
 

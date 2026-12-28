@@ -82,10 +82,10 @@ class AwsKmsDecisionSignerTest {
                 KEY_ARN, "cross-tenant", 3, 0L));
         assertEquals(1, accessDeniedCalls.get());
 
-        // BackendProductionConfigValidator accepts hardware-backed AwsKmsDecisionSigner when require-hardware-backed=true.
+        // BackendProductionConfigValidator accepts hardware-backed AwsKmsDecisionSigner with provider=aws-kms.
         BackendProductionConfigValidator validator = new BackendProductionConfigValidator(
                 true, "rev-token", true, true, "", "", "", "",
-                "prod-decision-k1", true, false, true, null, signer);
+                "prod-decision-k1", "aws-kms", true, false, true, null, signer);
         assertTrue(validator.collectViolations().stream().noneMatch(m -> m.contains("DecisionSigner")));
         assertTrue(validator.collectViolations().stream().noneMatch(m -> m.contains("ephemeral")));
         assertTrue(validator.collectViolations().stream().noneMatch(m -> m.contains("hardware-backed")));

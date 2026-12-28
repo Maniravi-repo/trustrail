@@ -8,7 +8,15 @@ terraform {
   }
 }
 
+locals {
+  # Stage 3: when creating the cross-account role, authorize ONLY that role on the
+  # customer KMS key policy so TrustRail Cloud cannot bypass STS AssumeRole + ExternalId.
+  effective_decision_signer_principal_arn = var.create_cross_account_decision_role ? aws_iam_role.decision_signer_cross_account[0].arn : var.decision_signer_principal_arn
+}
+
 # 1. TrustRail Cloud Decision Signing Key (Stage 2: TrustRail account, or Stage 3: Customer account with STS ExternalId).
+# Note: kms:DescribeKey and kms:GetPublicKey do NOT populate kms:SigningAlgorithm in IAM evaluation,
+# so they MUST be in a separate statement from kms:Sign.
 resource "aws_kms_key" "decision_signer" {
   description              = "TrustRail decision receipt signing key (Ed25519)"
   key_usage                = "SIGN_VERIFY"
@@ -27,15 +35,21 @@ resource "aws_kms_key" "decision_signer" {
         Resource  = "*"
       },
       {
-        Sid       = "AllowDecisionSignerEd25519Only"
+        Sid       = "AllowDecisionSignerReadKeyMetadata"
         Effect    = "Allow"
-        Principal = { AWS = var.decision_signer_principal_arn }
+        Principal = { AWS = local.effective_decision_signer_principal_arn }
         Action = [
           "kms:DescribeKey",
-          "kms:GetPublicKey",
-          "kms:Sign"
+          "kms:GetPublicKey"
         ]
         Resource = "*"
+      },
+      {
+        Sid       = "AllowDecisionSignerEd25519SignOnly"
+        Effect    = "Allow"
+        Principal = { AWS = local.effective_decision_signer_principal_arn }
+        Action    = ["kms:Sign"]
+        Resource  = "*"
         Condition = {
           StringEquals = {
             "kms:SigningAlgorithm" = "ED25519_SHA_512"
@@ -78,16 +92,28 @@ resource "aws_iam_role_policy" "decision_signer_cross_account" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = ["kms:DescribeKey", "kms:GetPublicKey", "kms:Sign"]
-      Resource = aws_kms_key.decision_signer.arn
-      Condition = {
-        StringEquals = {
-          "kms:SigningAlgorithm" = "ED25519_SHA_512"
+    Statement = [
+      {
+        Sid    = "ReadDecisionKeyMetadata"
+        Effect = "Allow"
+        Action = [
+          "kms:DescribeKey",
+          "kms:GetPublicKey"
+        ]
+        Resource = aws_kms_key.decision_signer.arn
+      },
+      {
+        Sid      = "SignEd25519Only"
+        Effect   = "Allow"
+        Action   = ["kms:Sign"]
+        Resource = aws_kms_key.decision_signer.arn
+        Condition = {
+          StringEquals = {
+            "kms:SigningAlgorithm" = "ED25519_SHA_512"
+          }
         }
       }
-    }]
+    ]
   })
 }
 
@@ -110,15 +136,21 @@ resource "aws_kms_key" "gateway_cosigner" {
         Resource  = "*"
       },
       {
-        Sid       = "AllowCustomerGatewayWorkloadOnly"
+        Sid       = "AllowCustomerGatewayReadKeyMetadata"
         Effect    = "Allow"
         Principal = { AWS = var.gateway_workload_role_arn }
         Action = [
           "kms:DescribeKey",
-          "kms:GetPublicKey",
-          "kms:Sign"
+          "kms:GetPublicKey"
         ]
         Resource = "*"
+      },
+      {
+        Sid       = "AllowCustomerGatewayEd25519SignOnly"
+        Effect    = "Allow"
+        Principal = { AWS = var.gateway_workload_role_arn }
+        Action    = ["kms:Sign"]
+        Resource  = "*"
         Condition = {
           StringEquals = {
             "kms:SigningAlgorithm" = "ED25519_SHA_512"

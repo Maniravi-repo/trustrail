@@ -90,16 +90,16 @@ class BackendProductionConfigValidatorTest {
         String pubB64 = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
         String wrongPubB64 = Base64.getEncoder().encodeToString(otherPair.getPublic().getEncoded());
 
-        Map<String, Object> valid = baseProdProps(clientKs, trustStore, privB64, pubB64);
+        Map<String, Object> valid = baseProdProps(clientKs, trustStore);
 
-        // 1. Valid production configuration starts cleanly:
+        // 1. Valid production configuration starts cleanly with a hardware-backed DecisionSigner:
         //    - loopback 127.0.0.1 is rejected by EndpointSecurityValidator (SSRF protection)
         //    - live mTLS handshake with SAN-to-gatewayId binding succeeds when loopback is allowed for the test harness
         AtomicInteger hits = new AtomicInteger();
         AtomicReference<String> revHeader = new AtomicReference<>();
         AtomicReference<String> body = new AtomicReference<>();
         HttpsServer server = startMtlsServer(serverKs, trustStore, hits, revHeader, body);
-        try (AnnotationConfigApplicationContext ctx = startContext(valid)) {
+        try (AnnotationConfigApplicationContext ctx = startContextWithSigner(valid, hardwareSigner(pubB64))) {
             GatewayRevocationPushService prodService = ctx.getBean(GatewayRevocationPushService.class);
             String url = "https://127.0.0.1:" + server.getAddress().getPort();
             assertFalse(prodService.deliver(url, "gw-prod-1", "tenant-1", 3, "mnd-1", 1));
@@ -157,6 +157,7 @@ class BackendProductionConfigValidatorTest {
 
         // 6. Ephemeral DecisionSigningService MUST fail startup.
         Map<String, Object> ephemeral = new HashMap<>(valid);
+        ephemeral.put("trustrail.authorization.signing.provider", "env");
         ephemeral.put("trustrail.authorization.signing-key-pkcs8-base64", "");
         ephemeral.put("trustrail.authorization.signing-key-public-x509-base64", "");
         assertTrue(rootMessage(assertThrows(BeanCreationException.class, () -> startContext(ephemeral)))
@@ -166,8 +167,17 @@ class BackendProductionConfigValidatorTest {
         assertThrows(IllegalStateException.class,
                 () -> new DecisionSigningService(privB64, wrongPubB64, "prod-k1"));
 
-        // 8. require-hardware-backed-signer=true with software DecisionSigningService MUST fail startup.
-        Map<String, Object> requireHsm = new HashMap<>(valid);
+        // 8. Software DecisionSigningService MUST fail production startup EVEN when require-hardware-backed-signer=false.
+        Map<String, Object> softwareProd = new HashMap<>(valid);
+        softwareProd.put("trustrail.authorization.signing.provider", "env");
+        softwareProd.put("trustrail.authorization.signing-key-pkcs8-base64", privB64);
+        softwareProd.put("trustrail.authorization.signing-key-public-x509-base64", pubB64);
+        softwareProd.put("trustrail.authorization.require-hardware-backed-signer", "false");
+        String swMsg = rootMessage(assertThrows(BeanCreationException.class, () -> startContext(softwareProd)));
+        assertTrue(swMsg.contains("hardware-backed"));
+        assertTrue(swMsg.contains("must not be 'env'"));
+
+        Map<String, Object> requireHsm = new HashMap<>(softwareProd);
         requireHsm.put("trustrail.authorization.require-hardware-backed-signer", "true");
         assertTrue(rootMessage(assertThrows(BeanCreationException.class, () -> startContext(requireHsm)))
                 .contains("hardware-backed"));
@@ -203,7 +213,31 @@ class BackendProductionConfigValidatorTest {
         return ctx;
     }
 
-    private static Map<String, Object> baseProdProps(Path clientKs, Path trustStore, String privB64, String pubB64) {
+    private static AnnotationConfigApplicationContext startContextWithSigner(
+            Map<String, Object> props, DecisionSigner signer) {
+        AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
+        ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", props));
+        ctx.registerBean(DecisionSigner.class, () -> signer);
+        ctx.register(BaseConfig.class,
+                EndpointSecurityValidator.class,
+                RevocationMtlsSslContextFactory.class, GatewayRevocationPushService.class,
+                BackendProductionConfigValidator.class);
+        ctx.refresh();
+        return ctx;
+    }
+
+    private static DecisionSigner hardwareSigner(String pubB64) {
+        return new DecisionSigner() {
+            @Override public String keyId() { return "aws-kms-prod-k1"; }
+            @Override public String publicKeyX509Base64() { return pubB64; }
+            @Override public String sign(byte[] payload) { return "sig"; }
+            @Override public boolean verify(byte[] payload, String sig) { return "sig".equals(sig); }
+            @Override public boolean isHardwareBacked() { return true; }
+            @Override public boolean isEphemeral() { return false; }
+        };
+    }
+
+    private static Map<String, Object> baseProdProps(Path clientKs, Path trustStore) {
         Map<String, Object> props = new HashMap<>();
         props.put("trustrail.production-mode", "true");
         props.put("trustrail.gateway.push-auth-token", "rev-prod-token-2026");
@@ -215,9 +249,8 @@ class BackendProductionConfigValidatorTest {
         props.put("trustrail.gateway.push-mtls.key-store-password", PASSWORD);
         props.put("trustrail.gateway.push-mtls.trust-store-path", trustStore.toString());
         props.put("trustrail.gateway.push-mtls.trust-store-password", PASSWORD);
-        props.put("trustrail.authorization.signing-key-pkcs8-base64", privB64);
-        props.put("trustrail.authorization.signing-key-public-x509-base64", pubB64);
-        props.put("trustrail.authorization.signing-key-id", "prod-ed25519-k1");
+        props.put("trustrail.authorization.signing.provider", "aws-kms");
+        props.put("trustrail.authorization.signing-key-id", "aws-kms-prod-k1");
         props.put("trustrail.authorization.require-hardware-backed-signer", "false");
         return props;
     }

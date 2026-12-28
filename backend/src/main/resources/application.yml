@@ -34,6 +34,8 @@ trustrail:
     require-hardware-backed-signer: ${TRUSTRAIL_AUTHORIZATION_REQUIRE_HARDWARE_BACKED_SIGNER:false}
     signing:
       provider: ${TRUSTRAIL_AUTHORIZATION_SIGNING_PROVIDER:env}
+      require-tenant-isolated-keys: ${TRUSTRAIL_AUTHORIZATION_REQUIRE_TENANT_ISOLATED_KEYS:false}
+      tenant-keys-json: ${TRUSTRAIL_AUTHORIZATION_TENANT_KEYS_JSON:}
       aws-kms:
         key-arn: ${TRUSTRAIL_AUTHORIZATION_AWS_KMS_KEY_ARN:}
         region: ${TRUSTRAIL_AUTHORIZATION_AWS_KMS_REGION:}

@@ -30,6 +30,7 @@ public class BackendProductionConfigValidator {
     private final String trustStorePath;
     private final String trustStorePassword;
     private final String signingKeyId;
+    private final String signingProviderType;
     private final boolean requireHardwareBackedSigner;
     private final boolean allowPrivateEndpoints;
     private final boolean requirePeerIdentityBinding;
@@ -51,7 +52,7 @@ public class BackendProductionConfigValidator {
             @Nullable DecisionSigner decisionSigner) {
         this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
                 keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
-                signingKeyId, requireHardwareBackedSigner, false, true, mtlsFactory, decisionSigner);
+                signingKeyId, "env", requireHardwareBackedSigner, false, true, mtlsFactory, decisionSigner);
     }
 
     @Autowired
@@ -65,6 +66,7 @@ public class BackendProductionConfigValidator {
             @Value("${trustrail.gateway.push-mtls.trust-store-path:}") String trustStorePath,
             @Value("${trustrail.gateway.push-mtls.trust-store-password:}") String trustStorePassword,
             @Value("${trustrail.authorization.signing-key-id:}") String signingKeyId,
+            @Value("${trustrail.authorization.signing.provider:env}") String signingProviderType,
             @Value("${trustrail.authorization.require-hardware-backed-signer:false}") boolean requireHardwareBackedSigner,
             @Value("${trustrail.gateway.egress.allow-private-endpoints:false}") boolean allowPrivateEndpoints,
             @Value("${trustrail.gateway.push-mtls.require-peer-identity-binding:false}") boolean requirePeerIdentityBinding,
@@ -79,6 +81,7 @@ public class BackendProductionConfigValidator {
         this.trustStorePath = trustStorePath;
         this.trustStorePassword = trustStorePassword;
         this.signingKeyId = signingKeyId;
+        this.signingProviderType = signingProviderType;
         this.requireHardwareBackedSigner = requireHardwareBackedSigner;
         this.allowPrivateEndpoints = allowPrivateEndpoints;
         this.requirePeerIdentityBinding = requirePeerIdentityBinding;
@@ -152,8 +155,13 @@ public class BackendProductionConfigValidator {
             if (isBlank(decisionSigner.publicKeyX509Base64())) {
                 v.add("DecisionSigner must expose a valid X.509 public key in production");
             }
-            if (requireHardwareBackedSigner && !decisionSigner.isHardwareBacked()) {
-                v.add("DecisionSigner must be hardware-backed (HSM/KMS) when require-hardware-backed-signer=true");
+            String normalizedProvider = signingProviderType == null ? "" : signingProviderType.trim();
+            if ("env".equalsIgnoreCase(normalizedProvider)) {
+                v.add("trustrail.authorization.signing.provider must not be 'env' in production (hardware-backed KMS/HSM mandatory)");
+            }
+            if (!decisionSigner.isHardwareBacked()) {
+                v.add("DecisionSigner must be hardware-backed (HSM/KMS) in production"
+                        + (requireHardwareBackedSigner ? " (require-hardware-backed-signer=true)" : ""));
             }
         }
         return v;
