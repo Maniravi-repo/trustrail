@@ -156,6 +156,9 @@ public class GatewayProductionConfigValidator {
             }
             if (isBlank(signingProvider.publicKeyX509Base64())) {
                 v.add("GatewaySigningProvider must expose a non-blank X.509 public key in production");
+            } else if (!isBlank(cloudPublicKey)
+                    && cloudPublicKey.trim().equals(signingProvider.publicKeyX509Base64().trim())) {
+                v.add("Gateway co-signing key must differ from TrustRail Cloud decision signing key (dual-root separation)");
             }
             if (requireHardwareBackedSigning) {
                 if ("env".equalsIgnoreCase(signingProviderType == null ? "" : signingProviderType.trim())) {

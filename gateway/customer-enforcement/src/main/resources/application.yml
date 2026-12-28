@@ -44,6 +44,10 @@ trustrail:
     signing:
       provider: ${GATEWAY_SIGNING_PROVIDER:env}
       require-hardware-backed: ${GATEWAY_SIGNING_REQUIRE_HARDWARE_BACKED:false}
+      aws-kms:
+        key-arn: ${GATEWAY_SIGNING_AWS_KMS_KEY_ARN:}
+        region: ${GATEWAY_SIGNING_AWS_KMS_REGION:}
+        key-id: ${GATEWAY_SIGNING_AWS_KMS_KEY_ID:}
       kms-http:
         sign-url: ${GATEWAY_SIGNING_KMS_HTTP_SIGN_URL:}
         bearer-token: ${GATEWAY_SIGNING_KMS_HTTP_BEARER_TOKEN:}

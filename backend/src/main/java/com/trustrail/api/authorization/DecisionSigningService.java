@@ -14,9 +14,16 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
+/**
+ * Software Ed25519 decision signer intended for local development and tests.
+ * Gated on {@code trustrail.authorization.signing.provider=env} (default).
+ * Production deployments should select {@code provider=aws-kms} ({@link AwsKmsDecisionSigner}).
+ */
 @Component
+@ConditionalOnProperty(name = "trustrail.authorization.signing.provider", havingValue = "env", matchIfMissing = true)
 public class DecisionSigningService implements DecisionSigner {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(DecisionSigningService.class);
