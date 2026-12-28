@@ -1,0 +1,254 @@
+package com.trustrail.gateway;
+
+import java.math.BigDecimal;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+
+import javax.net.ssl.SSLContext;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.lang.Nullable;
+import org.springframework.stereotype.Component;
+
+/**
+ * RazorpayX Payouts v1 ({@code /v1/payouts}) implementation of {@link FinanceConnector}
+ * using pure JDK {@link HttpClient} (no extra SDK dependency surface).
+ *
+ * <p>Activated via {@code trustrail.gateway.finance-connector.mode=razorpayx}.
+ * Enforces:
+ * <ul>
+ *   <li>HTTPS-only base URL, no userInfo/fragment, and {@code Redirect.NEVER}</li>
+ *   <li>Mandatory local Ed25519 co-signature verification before any network call</li>
+ *   <li>{@code allow-live-keys=false} safety default rejecting {@code rzp_live_*} keys
+ *       until explicitly enabled for production cutover</li>
+ *   <li>Exact minor-unit (paise) conversion (rejects sub-paise amounts)</li>
+ *   <li>HTTP Basic authentication and {@code X-Payout-Idempotency} header forwarding</li>
+ *   <li>Fail-safe mapping: {@code queued}/{@code pending}/{@code processing}/{@code 3xx}/
+ *       {@code 409}/{@code 429}/{@code 5xx}/timeouts return {@code UNKNOWN} for reconciliation</li>
+ * </ul>
+ *
+ * <p>Note: Live money movement additionally requires resolving {@code beneficiaryFingerprint}
+ * to a pre-verified RazorpayX {@code fund_account_id} and explicit rail {@code mode}
+ * ({@code NEFT}/{@code RTGS}/{@code IMPS}/{@code UPI}) during customer onboarding.
+ */
+@Component
+@ConditionalOnProperty(name = "trustrail.gateway.finance-connector.mode", havingValue = "razorpayx")
+public class RazorpayXFinanceConnector implements FinanceConnector {
+
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
+
+    private final URI baseUri;
+    private final String authorizationHeader;
+    private final String accountNumber;
+    private final String trustedPublicKeyX509Base64;
+    private final ObjectMapper objectMapper;
+    private final HttpClient httpClient;
+
+    @Autowired
+    public RazorpayXFinanceConnector(
+            ObjectMapper objectMapper,
+            @Nullable GatewaySigningProvider gatewaySigner,
+            @Value("${trustrail.gateway.finance-connector.razorpayx.base-url:https://api.razorpay.com}") String baseUrl,
+            @Value("${trustrail.gateway.finance-connector.razorpayx.key-id:}") String keyId,
+            @Value("${trustrail.gateway.finance-connector.razorpayx.key-secret:}") String keySecret,
+            @Value("${trustrail.gateway.finance-connector.razorpayx.account-number:}") String accountNumber,
+            @Value("${trustrail.gateway.finance-connector.razorpayx.allow-live-keys:false}") boolean allowLiveKeys,
+            @Value("${trustrail.gateway.finance-connector.razorpayx.trusted-public-key-x509-base64:}") String configuredPubKey) {
+        this(objectMapper,
+                (configuredPubKey != null && !configuredPubKey.isBlank())
+                        ? configuredPubKey.trim()
+                        : (gatewaySigner == null ? "" : gatewaySigner.publicKeyX509Base64()),
+                baseUrl,
+                keyId,
+                keySecret,
+                accountNumber,
+                allowLiveKeys,
+                null);
+    }
+
+    RazorpayXFinanceConnector(
+            ObjectMapper objectMapper,
+            String trustedPublicKeyX509Base64,
+            String baseUrl,
+            String keyId,
+            String keySecret,
+            String accountNumber,
+            boolean allowLiveKeys,
+            @Nullable SSLContext sslContext) {
+        this.objectMapper = objectMapper;
+        this.trustedPublicKeyX509Base64 = trustedPublicKeyX509Base64 == null ? "" : trustedPublicKeyX509Base64.trim();
+        String trimmedKeyId = keyId == null ? "" : keyId.trim();
+        String trimmedKeySecret = keySecret == null ? "" : keySecret.trim();
+        this.accountNumber = accountNumber == null ? "" : accountNumber.trim();
+        this.baseUri = HttpFinanceConnector.validateHttpsBaseUri(
+                baseUrl, "trustrail.gateway.finance-connector.razorpayx.base-url");
+        if (trimmedKeyId.isBlank() || trimmedKeySecret.isBlank()) {
+            throw new IllegalStateException("RazorpayX key-id and key-secret are required (failing closed)");
+        }
+        if (this.accountNumber.isBlank()) {
+            throw new IllegalStateException("RazorpayX account-number is required (failing closed)");
+        }
+        if (!allowLiveKeys && trimmedKeyId.startsWith("rzp_live_")) {
+            throw new IllegalStateException(
+                    "RazorpayX live key rejected while allow-live-keys=false (safety guard)");
+        }
+        if (this.trustedPublicKeyX509Base64.isBlank()) {
+            throw new IllegalStateException(
+                    "RazorpayXFinanceConnector requires a trusted customer Ed25519 public key (failing closed)");
+        }
+        String credentials = trimmedKeyId + ":" + trimmedKeySecret;
+        this.authorizationHeader = "Basic " + Base64.getEncoder()
+                .encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(TIMEOUT)
+                .followRedirects(HttpClient.Redirect.NEVER);
+        if (sslContext != null) {
+            builder.sslContext(sslContext);
+        }
+        this.httpClient = builder.build();
+    }
+
+    @Override
+    public boolean isSimulated() {
+        return false;
+    }
+
+    @Override
+    public GatewayModels.ExecutionOutcome execute(
+            String jti,
+            String idempotencyReference,
+            BigDecimal amount,
+            String currency,
+            String beneficiaryFingerprint,
+            String coSignInput,
+            String localCoSignature) {
+        if (coSignInput == null || localCoSignature == null || localCoSignature.isBlank()
+                || !GatewaySigner.verifyEd25519(
+                        trustedPublicKeyX509Base64,
+                        coSignInput.getBytes(StandardCharsets.UTF_8),
+                        localCoSignature)) {
+            throw new SecurityException(
+                    "RazorpayXFinanceConnector rejected payout: invalid or missing customer Ed25519 co-signature");
+        }
+        long minorUnits;
+        try {
+            minorUnits = amount.movePointRight(2).longValueExact();
+            if (minorUnits <= 0) {
+                throw new IllegalArgumentException("Amount must be positive");
+            }
+        } catch (RuntimeException exception) {
+            return new GatewayModels.ExecutionOutcome(
+                    "FAILED", idempotencyReference, "Invalid payout amount precision: " + amount);
+        }
+
+        Map<String, Object> notes = new LinkedHashMap<>();
+        notes.put("trustrail_jti", jti);
+        notes.put("beneficiary_fingerprint", beneficiaryFingerprint);
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("account_number", accountNumber);
+        payload.put("amount", minorUnits);
+        payload.put("currency", currency == null ? "" : currency.trim().toUpperCase(Locale.ROOT));
+        payload.put("reference_id", idempotencyReference);
+        payload.put("notes", notes);
+
+        try {
+            String jsonBody = objectMapper.writeValueAsString(payload);
+            HttpRequest request = HttpRequest.newBuilder(URI.create(baseUri + "/v1/payouts"))
+                    .timeout(TIMEOUT)
+                    .header("Authorization", authorizationHeader)
+                    .header("Content-Type", "application/json")
+                    .header("X-Payout-Idempotency", idempotencyReference)
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            int code = response.statusCode();
+            if (code >= 200 && code < 300) {
+                return mapPayoutResponse(response.body(), idempotencyReference);
+            }
+            if (code == 400 || code == 401 || code == 403 || code == 422) {
+                return new GatewayModels.ExecutionOutcome(
+                        "FAILED", idempotencyReference, "RazorpayX rejected payout with HTTP " + code);
+            }
+            return new GatewayModels.ExecutionOutcome(
+                    "UNKNOWN", idempotencyReference, "Ambiguous RazorpayX HTTP " + code + "; reconcile before retry");
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return new GatewayModels.ExecutionOutcome("UNKNOWN", idempotencyReference, "Interrupted awaiting RazorpayX");
+        } catch (Exception exception) {
+            return new GatewayModels.ExecutionOutcome(
+                    "UNKNOWN", idempotencyReference, "RazorpayX transport error: " + exception.getMessage());
+        }
+    }
+
+    @Override
+    public String queryStatus(String executionReference) {
+        if (executionReference == null || executionReference.isBlank()) {
+            return "UNKNOWN";
+        }
+        try {
+            HttpRequest request = HttpRequest.newBuilder(
+                            URI.create(baseUri + "/v1/payouts/" + encode(executionReference)))
+                    .timeout(TIMEOUT)
+                    .header("Authorization", authorizationHeader)
+                    .GET()
+                    .build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                return "UNKNOWN";
+            }
+            JsonNode node = objectMapper.readTree(response.body());
+            return mapRazorpayStatus(node.path("status").asText(""));
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return "UNKNOWN";
+        } catch (Exception exception) {
+            return "UNKNOWN";
+        }
+    }
+
+    private GatewayModels.ExecutionOutcome mapPayoutResponse(String body, String defaultRef) {
+        try {
+            JsonNode node = objectMapper.readTree(body);
+            String payoutId = node.path("id").asText(defaultRef);
+            if (payoutId == null || payoutId.isBlank()) {
+                payoutId = defaultRef;
+            }
+            String razorpayStatus = node.path("status").asText("");
+            String mapped = mapRazorpayStatus(razorpayStatus);
+            return new GatewayModels.ExecutionOutcome(
+                    mapped, payoutId, "RazorpayX payout status=" + razorpayStatus);
+        } catch (Exception exception) {
+            return new GatewayModels.ExecutionOutcome(
+                    "UNKNOWN", defaultRef, "Malformed RazorpayX JSON response; reconcile before retry");
+        }
+    }
+
+    private static String mapRazorpayStatus(String status) {
+        if (status == null) {
+            return "UNKNOWN";
+        }
+        return switch (status.trim().toLowerCase(Locale.ROOT)) {
+            case "processed" -> "SUCCEEDED";
+            case "rejected", "cancelled", "reversed" -> "FAILED";
+            default -> "UNKNOWN"; // queued, pending, processing, or unrecognized must reconcile
+        };
+    }
+
+    private static String encode(String value) {
+        return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
+    }
+}
