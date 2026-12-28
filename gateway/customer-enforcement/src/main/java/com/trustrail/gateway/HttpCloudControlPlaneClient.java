@@ -76,7 +76,9 @@ public class HttpCloudControlPlaneClient implements CloudControlPlaneClient {
     }
 
     private static HttpClient buildClient(SSLContext sslContext) {
-        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(TIMEOUT);
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(TIMEOUT)
+                .followRedirects(HttpClient.Redirect.NEVER);
         if (sslContext != null) {
             builder.sslContext(sslContext);
         }

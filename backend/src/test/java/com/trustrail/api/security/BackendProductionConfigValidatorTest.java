@@ -79,7 +79,7 @@ class BackendProductionConfigValidatorTest {
 
         createCa(caKs, caCert, "CN=TrustRail-Backend-Prod-CA");
         createTrustStore(trustStore, "ca", caCert);
-        createSignedCert(caKs, caCert, serverKs, "server", "CN=127.0.0.1", "san=ip:127.0.0.1,dns:localhost", "30", null);
+        createSignedCert(caKs, caCert, serverKs, "server", "CN=127.0.0.1", "san=ip:127.0.0.1,dns:localhost,dns:gw-prod-1", "30", null);
         createSignedCert(caKs, caCert, clientKs, "client", "CN=trustrail-cloud-prod", null, "30", null);
         createSignedCert(caKs, caCert, expiredKs, "client", "CN=expired-cloud", null, "1", "2020/01/01 00:00:00");
         Files.writeString(corruptKs, "not-a-pkcs12-store");
@@ -92,15 +92,24 @@ class BackendProductionConfigValidatorTest {
 
         Map<String, Object> valid = baseProdProps(clientKs, trustStore, privB64, pubB64);
 
-        // 1. Valid production configuration starts cleanly and delivers over live mTLS.
+        // 1. Valid production configuration starts cleanly:
+        //    - loopback 127.0.0.1 is rejected by EndpointSecurityValidator (SSRF protection)
+        //    - live mTLS handshake with SAN-to-gatewayId binding succeeds when loopback is allowed for the test harness
         AtomicInteger hits = new AtomicInteger();
         AtomicReference<String> revHeader = new AtomicReference<>();
         AtomicReference<String> body = new AtomicReference<>();
         HttpsServer server = startMtlsServer(serverKs, trustStore, hits, revHeader, body);
         try (AnnotationConfigApplicationContext ctx = startContext(valid)) {
-            GatewayRevocationPushService service = ctx.getBean(GatewayRevocationPushService.class);
+            GatewayRevocationPushService prodService = ctx.getBean(GatewayRevocationPushService.class);
             String url = "https://127.0.0.1:" + server.getAddress().getPort();
-            assertTrue(service.deliver(url, "gw-prod-1", "tenant-1", 3, "mnd-1", 1));
+            assertFalse(prodService.deliver(url, "gw-prod-1", "tenant-1", 3, "mnd-1", 1));
+            assertEquals(0, hits.get());
+
+            GatewayRevocationPushService localHarnessService = new GatewayRevocationPushService(
+                    null, new ObjectMapper(), "rev-prod-token-2026",
+                    ctx.getBean(RevocationMtlsSslContextFactory.class), true,
+                    new EndpointSecurityValidator(true, ""));
+            assertTrue(localHarnessService.deliver(url, "gw-prod-1", "tenant-1", 3, "mnd-1", 1));
             assertEquals(1, hits.get());
             assertEquals("rev-prod-token-2026", revHeader.get());
             assertTrue(body.get().contains("\"gatewayId\":\"gw-prod-1\""));
@@ -163,6 +172,17 @@ class BackendProductionConfigValidatorTest {
         assertTrue(rootMessage(assertThrows(BeanCreationException.class, () -> startContext(requireHsm)))
                 .contains("hardware-backed"));
 
+        // 8b. allow-private-endpoints=true and require-peer-identity-binding=false MUST fail prod startup.
+        Map<String, Object> privateAllowed = new HashMap<>(valid);
+        privateAllowed.put("trustrail.gateway.egress.allow-private-endpoints", "true");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class, () -> startContext(privateAllowed)))
+                .contains("allow-private-endpoints"));
+
+        Map<String, Object> noIdentityPin = new HashMap<>(valid);
+        noIdentityPin.put("trustrail.gateway.push-mtls.require-peer-identity-binding", "false");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class, () -> startContext(noIdentityPin)))
+                .contains("require-peer-identity-binding"));
+
         // 9. Non-production mode skips enforcement for local dev.
         Map<String, Object> dev = new HashMap<>();
         dev.put("trustrail.production-mode", "false");
@@ -176,6 +196,7 @@ class BackendProductionConfigValidatorTest {
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", props));
         ctx.register(BaseConfig.class, DecisionSigningService.class,
+                EndpointSecurityValidator.class,
                 RevocationMtlsSslContextFactory.class, GatewayRevocationPushService.class,
                 BackendProductionConfigValidator.class);
         ctx.refresh();
@@ -188,6 +209,8 @@ class BackendProductionConfigValidatorTest {
         props.put("trustrail.gateway.push-auth-token", "rev-prod-token-2026");
         props.put("trustrail.gateway.push-mtls.enabled", "true");
         props.put("trustrail.gateway.push-mtls.required", "true");
+        props.put("trustrail.gateway.push-mtls.require-peer-identity-binding", "true");
+        props.put("trustrail.gateway.egress.allow-private-endpoints", "false");
         props.put("trustrail.gateway.push-mtls.key-store-path", clientKs.toString());
         props.put("trustrail.gateway.push-mtls.key-store-password", PASSWORD);
         props.put("trustrail.gateway.push-mtls.trust-store-path", trustStore.toString());
