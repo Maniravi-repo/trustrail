@@ -67,6 +67,20 @@ jobs:
 
   customer-gateway:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: trustrail
+          POSTGRES_PASSWORD: trustrail_local_only
+          POSTGRES_DB: trustrail
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U trustrail -d trustrail"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     defaults:
       run:
         working-directory: gateway/customer-enforcement
@@ -77,7 +91,9 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Build and run dual-root enforcement gateway tests
+      - name: Build and run dual-root enforcement gateway tests (including PostgreSQL HA IT)
+        env:
+          TRUSTRAIL_REQUIRE_PG_TESTS: 'true'
         run: ../../backend/mvnw -B -f pom.xml test
 
   security-scans:
