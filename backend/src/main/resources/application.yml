@@ -17,6 +17,7 @@ server:
     include-message: never
 
 trustrail:
+  production-mode: ${TRUSTRAIL_PRODUCTION_MODE:false}
   local-helpers:
     enabled: ${TRUSTRAIL_LOCAL_HELPERS_ENABLED:false}
   supplier:
@@ -30,6 +31,7 @@ trustrail:
     signing-key-pkcs8-base64: ${TRUSTRAIL_AUTHORIZATION_SIGNING_KEY_PKCS8_BASE64:}
     signing-key-public-x509-base64: ${TRUSTRAIL_AUTHORIZATION_SIGNING_PUBLIC_KEY_X509_BASE64:}
     signing-key-id: ${TRUSTRAIL_AUTHORIZATION_SIGNING_KEY_ID:local-ephemeral-v1}
+    require-hardware-backed-signer: ${TRUSTRAIL_AUTHORIZATION_REQUIRE_HARDWARE_BACKED_SIGNER:false}
     token-issuer: ${TRUSTRAIL_AUTHORIZATION_TOKEN_ISSUER:trustrail-local}
   alerts:
     webhook-url: ${TRUSTRAIL_ALERT_WEBHOOK_URL:}

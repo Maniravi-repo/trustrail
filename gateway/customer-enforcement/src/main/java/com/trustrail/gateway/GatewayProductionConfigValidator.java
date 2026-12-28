@@ -7,6 +7,7 @@ import java.util.Locale;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
 /**
@@ -16,7 +17,8 @@ import org.springframework.stereotype.Component;
  * - Outbound mTLS enabled with valid client keystore and CA truststore
  * - Automatic outbox scheduler enabled
  * - PostgreSQL durable HA ledger (no file mode)
- * - No ephemeral signing keys
+ * - Non-mock, non-simulated production FinanceConnector bean
+ * - Non-ephemeral signing provider (and hardware-backed HSM/KMS when required)
  * - Mandatory cloud consumption/confirmation sync
  * - Separate auth tokens for execution and revocation endpoints
  * - Bounded revocation heartbeat staleness window
@@ -45,6 +47,11 @@ public class GatewayProductionConfigValidator {
     private final String mtlsTrustStorePath;
     private final String mtlsTrustStorePassword;
     private final MtlsSslContextFactory mtlsSslContextFactory;
+    private final String financeConnectorMode;
+    private final FinanceConnector financeConnector;
+    private final String signingProviderType;
+    private final boolean requireHardwareBackedSigning;
+    private final GatewaySigningProvider signingProvider;
 
     @Autowired
     public GatewayProductionConfigValidator(
@@ -68,7 +75,12 @@ public class GatewayProductionConfigValidator {
             @Value("${trustrail.gateway.mtls.key-store-password:}") String mtlsKeyStorePassword,
             @Value("${trustrail.gateway.mtls.trust-store-path:}") String mtlsTrustStorePath,
             @Value("${trustrail.gateway.mtls.trust-store-password:}") String mtlsTrustStorePassword,
-            MtlsSslContextFactory mtlsSslContextFactory) {
+            @Nullable MtlsSslContextFactory mtlsSslContextFactory,
+            @Value("${trustrail.gateway.finance-connector.mode:mock}") String financeConnectorMode,
+            @Nullable FinanceConnector financeConnector,
+            @Value("${trustrail.gateway.signing.provider:env}") String signingProviderType,
+            @Value("${trustrail.gateway.signing.require-hardware-backed:false}") boolean requireHardwareBackedSigning,
+            @Nullable GatewaySigningProvider signingProvider) {
         this.productionMode = productionMode;
         this.ledgerMode = ledgerMode;
         this.allowEphemeralFileLedger = allowEphemeralFileLedger;
@@ -90,6 +102,11 @@ public class GatewayProductionConfigValidator {
         this.mtlsTrustStorePath = mtlsTrustStorePath;
         this.mtlsTrustStorePassword = mtlsTrustStorePassword;
         this.mtlsSslContextFactory = mtlsSslContextFactory;
+        this.financeConnectorMode = financeConnectorMode;
+        this.financeConnector = financeConnector;
+        this.signingProviderType = signingProviderType;
+        this.requireHardwareBackedSigning = requireHardwareBackedSigning;
+        this.signingProvider = signingProvider;
     }
 
     @PostConstruct
@@ -120,6 +137,34 @@ public class GatewayProductionConfigValidator {
         }
         if (!outboxSchedulerEnabled) {
             v.add("trustrail.gateway.outbox.scheduler-enabled must be true in production");
+        }
+        if (isBlank(financeConnectorMode) || "mock".equalsIgnoreCase(financeConnectorMode.trim())) {
+            v.add("trustrail.gateway.finance-connector.mode must not be 'mock' in production");
+        }
+        if (financeConnector == null) {
+            v.add("A production FinanceConnector bean is required in production");
+        } else if (financeConnector instanceof MockFinanceConnector || financeConnector.isSimulated()) {
+            v.add("MockFinanceConnector and simulated FinanceConnector implementations are rejected in production");
+        }
+        if (signingProvider == null) {
+            v.add("A GatewaySigningProvider bean is required in production");
+        } else {
+            if (signingProvider.isEphemeral()
+                    || isBlank(signingProvider.keyId())
+                    || signingProvider.keyId().startsWith("gateway-ephemeral-")) {
+                v.add("GatewaySigningProvider must not use an ephemeral signing key in production");
+            }
+            if (isBlank(signingProvider.publicKeyX509Base64())) {
+                v.add("GatewaySigningProvider must expose a non-blank X.509 public key in production");
+            }
+            if (requireHardwareBackedSigning) {
+                if ("env".equalsIgnoreCase(signingProviderType == null ? "" : signingProviderType.trim())) {
+                    v.add("trustrail.gateway.signing.provider must not be 'env' when require-hardware-backed=true");
+                }
+                if (!signingProvider.isHardwareBacked()) {
+                    v.add("GatewaySigningProvider must be hardware-backed (HSM/KMS) when require-hardware-backed=true");
+                }
+            }
         }
         if (cloudBaseUrl == null || !cloudBaseUrl.trim().toLowerCase(Locale.ROOT).startsWith("https://")) {
             v.add("cloud-base-url must use https:// in production");

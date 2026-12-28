@@ -29,7 +29,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class DualRootEnforcer {
 
-    private final GatewaySigner localSigner;
+    private final GatewaySigningProvider localSigner;
     private final ExecutionLedger ledger;
     private final FinanceConnector connector;
     private final CloudControlPlaneClient cloudClient;
@@ -51,7 +51,7 @@ public class DualRootEnforcer {
 
     @Autowired
     public DualRootEnforcer(
-            GatewaySigner localSigner,
+            GatewaySigningProvider localSigner,
             ExecutionLedger ledger,
             FinanceConnector connector,
             CloudControlPlaneClient cloudClient,
