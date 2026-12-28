@@ -72,28 +72,25 @@ public class JdbcConfirmationOutbox implements ConfirmationOutbox {
     public List<GatewayModels.OutboxRecord> claimBatch(int batchSize, Instant now, long leaseSeconds) {
         Timestamp nowTs = Timestamp.from(now);
         Timestamp leaseUntil = Timestamp.from(now.plusSeconds(Math.max(leaseSeconds, 1)));
-        List<String> ids = jdbcTemplate.query("""
-                SELECT jti
-                FROM gateway_confirm_outbox
-                WHERE status = 'PENDING' AND next_attempt_at <= ?
-                ORDER BY next_attempt_at ASC
-                LIMIT ?
-                FOR UPDATE SKIP LOCKED
-                """, (rs, n) -> rs.getString(1), nowTs, Math.max(batchSize, 1));
-        if (ids.isEmpty()) {
-            return List.of();
-        }
-        for (String jti : ids) {
-            jdbcTemplate.update("""
-                    UPDATE gateway_confirm_outbox
-                    SET next_attempt_at = ?, updated_at = ?
-                    WHERE jti = ? AND status = 'PENDING'
-                    """, leaseUntil, nowTs, jti);
-        }
-        return ids.stream()
-                .map(this::find)
-                .flatMap(Optional::stream)
-                .toList();
+        // Single atomic CTE UPDATE ... FOR UPDATE SKIP LOCKED RETURNING so concurrent
+        // workers never claim the same row even outside a Spring transaction proxy.
+        return jdbcTemplate.query("""
+                WITH claimed AS (
+                    SELECT jti
+                    FROM gateway_confirm_outbox
+                    WHERE status = 'PENDING' AND next_attempt_at <= ?
+                    ORDER BY next_attempt_at ASC
+                    LIMIT ?
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE gateway_confirm_outbox o
+                SET next_attempt_at = ?, updated_at = ?
+                FROM claimed
+                WHERE o.jti = claimed.jti
+                RETURNING o.jti, o.decision_id, o.execution_reference, o.execution_status,
+                          o.idempotency_key, o.status, o.attempts, o.max_attempts,
+                          o.next_attempt_at, o.last_error
+                """, this::mapRow, nowTs, Math.max(batchSize, 1), leaseUntil, nowTs);
     }
 
     @Override
