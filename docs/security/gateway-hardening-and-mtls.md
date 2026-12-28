@@ -87,7 +87,9 @@ trustrail:
 
 ### Real `FinanceConnector` & HSM/KMS Implementation Contract
 - **Finance connector:** Implement `FinanceConnector` inside the customer environment (`isSimulated()` returning `false`). Verify the customer-owned Ed25519 co-signature over `coSignInput` before releasing funds, enforce strict idempotency on `idempotencyReference`, keep ERP/bank credentials inside the connector boundary, and return `UNKNOWN` on timeouts for deterministic `queryStatus(...)` reconciliation.
+- **Reference HTTP connector (`HttpFinanceConnector`):** Activate via `trustrail.gateway.finance-connector.mode=http` and `trustrail.gateway.finance-connector.http.{base-url,bearer-token,trusted-public-key-x509-base64}`. Verifies Ed25519 co-signature locally before any outbound call, forwards `Idempotency-Key`, disables redirects, and maps ambiguous errors (`3xx`/`409`/`5xx`/malformed JSON) to `UNKNOWN`.
 - **HSM/KMS co-signer:** Extend `ExternalKmsGatewaySigner` (`isHardwareBacked() == true`) so private key bytes stay inside AWS KMS, GCP Cloud KMS, Azure Managed HSM, or a PKCS#11 HSM, and call `verifySelfTest()` during initialization.
+- **Reference HTTP KMS adapter (`HttpKmsGatewaySigner`):** Activate via `trustrail.gateway.signing.provider=kms-http` and `trustrail.gateway.signing.kms-http.{sign-url,bearer-token,key-id,public-key-x509-base64}`. Delegates Ed25519 signing over HTTPS/mTLS (no redirects) and runs `verifySelfTest()` at startup so mismatched or tampered remote keys fail closed. Both HTTP classes are reference contracts, **not** vendor-certified bank or HSM SDKs.
 
 ## Residual Risks & Deployment Prerequisites
 1. **Real `FinanceConnector` & HSM/KMS Clients Still Customer-Provided:** This repository now enforces the production boundary and startup rejection of mocks/ephemeral keys, but it does not ship a live bank/ERP adapter or cloud-vendor KMS/HSM SDK implementation.

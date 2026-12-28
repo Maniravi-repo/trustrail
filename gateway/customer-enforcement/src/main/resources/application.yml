@@ -37,9 +37,18 @@ trustrail:
     allow-ephemeral-file-ledger: ${GATEWAY_ALLOW_EPHEMERAL_FILE_LEDGER:false}
     finance-connector:
       mode: ${GATEWAY_FINANCE_CONNECTOR_MODE:mock}
+      http:
+        base-url: ${GATEWAY_FINANCE_CONNECTOR_HTTP_BASE_URL:}
+        bearer-token: ${GATEWAY_FINANCE_CONNECTOR_HTTP_BEARER_TOKEN:}
+        trusted-public-key-x509-base64: ${GATEWAY_FINANCE_CONNECTOR_TRUSTED_PUBLIC_KEY_X509_BASE64:}
     signing:
       provider: ${GATEWAY_SIGNING_PROVIDER:env}
       require-hardware-backed: ${GATEWAY_SIGNING_REQUIRE_HARDWARE_BACKED:false}
+      kms-http:
+        sign-url: ${GATEWAY_SIGNING_KMS_HTTP_SIGN_URL:}
+        bearer-token: ${GATEWAY_SIGNING_KMS_HTTP_BEARER_TOKEN:}
+        key-id: ${GATEWAY_SIGNING_KMS_HTTP_KEY_ID:}
+        public-key-x509-base64: ${GATEWAY_SIGNING_KMS_HTTP_PUBLIC_KEY_X509_BASE64:}
     outbox:
       scheduler-enabled: ${GATEWAY_OUTBOX_SCHEDULER_ENABLED:false}
       poll-interval-ms: ${GATEWAY_OUTBOX_POLL_INTERVAL_MS:5000}
