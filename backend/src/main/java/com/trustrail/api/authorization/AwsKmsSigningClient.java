@@ -241,11 +241,18 @@ public final class AwsKmsSigningClient {
 
     private static boolean isRetryable(Exception exception) {
         if (exception instanceof SdkServiceException sse) {
-            if (sse.isThrottlingException()) {
+            int code = sse.statusCode();
+            if (code == 429 || code == 500 || code == 502 || code == 503 || code == 504) {
                 return true;
             }
-            int code = sse.statusCode();
-            return code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+            if (sse instanceof software.amazon.awssdk.awscore.exception.AwsServiceException aws
+                    && aws.awsErrorDetails() != null) {
+                String errorCode = aws.awsErrorDetails().errorCode();
+                return "ThrottlingException".equals(errorCode)
+                        || "Throttling".equals(errorCode)
+                        || "RequestLimitExceeded".equals(errorCode)
+                        || "TooManyRequestsException".equals(errorCode);
+            }
         }
         return false;
     }
