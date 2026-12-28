@@ -201,11 +201,23 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
         String key = beneficiaryKey(tenantId, state.bankAccountId());
         GatewayModels.BeneficiaryState existing = beneficiaryStates.get(key);
         if (existing != null) {
+            boolean exactDuplicate = existing.accountVersion() == state.accountVersion()
+                    && existing.supplierId().equals(state.supplierId())
+                    && existing.accountFingerprint().equals(state.accountFingerprint())
+                    && existing.status().equals(state.status())
+                    && existing.activatesAtEpochSeconds() == state.activatesAtEpochSeconds();
+            if (exactDuplicate) {
+                return;
+            }
             if ("REVOKED".equals(existing.status()) && !"REVOKED".equals(state.status())) {
                 throw new IllegalStateException("Cannot revert a REVOKED beneficiary bank account");
             }
             if (state.accountVersion() < existing.accountVersion()) {
                 throw new IllegalStateException("Stale beneficiary accountVersion rejected (cannot roll back)");
+            }
+            if (state.accountVersion() == existing.accountVersion() && !"REVOKED".equals(state.status())) {
+                throw new IllegalStateException(
+                        "Conflicting beneficiary update at same accountVersion=" + state.accountVersion());
             }
         }
         Map<String, GatewayModels.BeneficiaryState> next = new HashMap<>(beneficiaryStates);

@@ -47,12 +47,7 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
             String purpose,
             boolean verified,
             String status,
-            String activatesAt) {
-
-        public BeneficiaryDestination(String fundAccountId, String mode, String purpose) {
-            this("", fundAccountId, mode, purpose, true, "ACTIVE", "");
-        }
-    }
+            String activatesAt) { }
 
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final Set<String> ALLOWED_MODES = Set.of("NEFT", "RTGS", "IMPS", "UPI");
@@ -148,8 +143,8 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
             String beneficiaryFingerprint,
             String coSignInput,
             String localCoSignature) {
-        return executeBound(jti, idempotencyReference, amount, currency, null,
-                beneficiaryFingerprint, coSignInput, localCoSignature);
+        throw new SecurityException(
+                "RazorpayXFinanceConnector disables legacy unbound execute(); use executeBound() with verified supplierId");
     }
 
     @Override
@@ -274,8 +269,11 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
                     "RazorpayXFinanceConnector rejected payout: beneficiary status is "
                             + destination.status() + " (" + fingerprint + ")");
         }
-        if (!destination.supplierId().isBlank() && supplierId != null && !supplierId.isBlank()
-                && !destination.supplierId().equals(supplierId.trim())) {
+        if (supplierId == null || supplierId.isBlank()) {
+            throw new SecurityException(
+                    "RazorpayXFinanceConnector rejected payout: supplierId is mandatory for bound execution");
+        }
+        if (!destination.supplierId().equals(supplierId.trim())) {
             throw new SecurityException(
                     "RazorpayXFinanceConnector rejected payout: beneficiary supplierId mismatch for " + fingerprint);
         }
@@ -338,6 +336,10 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
                 throw new IllegalStateException("RazorpayX beneficiary destination entry must not be blank/null");
             }
             String supplierId = dest.supplierId() == null ? "" : dest.supplierId().trim();
+            if (supplierId.isBlank()) {
+                throw new IllegalStateException(
+                        "RazorpayX supplierId for beneficiary " + fp + " is mandatory (failing closed)");
+            }
             String fundAccountId = dest.fundAccountId() == null ? "" : dest.fundAccountId().trim();
             if (!fundAccountId.startsWith("fa_") || fundAccountId.length() <= 3) {
                 throw new IllegalStateException(

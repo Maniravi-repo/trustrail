@@ -5,8 +5,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
-import com.trustrail.api.authorization.TenantDecisionSignerResolver;
-import com.trustrail.api.security.GatewayRevocationPushService;
 import com.trustrail.api.security.TenantActor;
 import com.trustrail.api.security.TenantContext;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -25,15 +23,14 @@ public class SupplierPassportService {
     private final SupplierAuditRepository auditRepository;
     private final TenantContext tenantContext;
     private final long coolingOffSeconds;
-    private final GatewayRevocationPushService gatewayRevocationPushService;
-    private final TenantDecisionSignerResolver signerResolver;
+    private final BeneficiarySyncOutboxService syncOutboxService;
 
     public SupplierPassportService(
             SupplierRepository supplierRepository,
             SupplierAuditRepository auditRepository,
             TenantContext tenantContext,
             long coolingOffSeconds) {
-        this(supplierRepository, auditRepository, tenantContext, coolingOffSeconds, null, null);
+        this(supplierRepository, auditRepository, tenantContext, coolingOffSeconds, null);
     }
 
     @Autowired
@@ -42,14 +39,12 @@ public class SupplierPassportService {
             SupplierAuditRepository auditRepository,
             TenantContext tenantContext,
             @Value("${trustrail.supplier.bank-account-cooling-off-seconds:86400}") long coolingOffSeconds,
-            @Nullable GatewayRevocationPushService gatewayRevocationPushService,
-            @Nullable TenantDecisionSignerResolver signerResolver) {
+            @Nullable BeneficiarySyncOutboxService syncOutboxService) {
         this.supplierRepository = supplierRepository;
         this.auditRepository = auditRepository;
         this.tenantContext = tenantContext;
         this.coolingOffSeconds = Math.max(0, coolingOffSeconds);
-        this.gatewayRevocationPushService = gatewayRevocationPushService;
-        this.signerResolver = signerResolver;
+        this.syncOutboxService = syncOutboxService;
     }
 
     @Transactional(readOnly = true)
@@ -63,8 +58,9 @@ public class SupplierPassportService {
     @Transactional(readOnly = true)
     public List<BankAccountResponse> listBankAccounts(TenantActor actor, UUID supplierId) {
         tenantContext.setTenant(actor.tenantId());
+        Instant now = Instant.now();
         return supplierRepository.listBankAccounts(actor.tenantId(), supplierId).stream()
-                .map(BankAccountResponse::from)
+                .map(account -> toResponseWithSyncStatus(actor.tenantId(), account, now))
                 .toList();
     }
 
@@ -99,7 +95,7 @@ public class SupplierPassportService {
                     HttpStatus.CONFLICT, "This account fingerprint already exists for the supplier");
         }
         auditRepository.bankAccountAdded(actor.tenantId(), actor.userId(), account);
-        return BankAccountResponse.from(account);
+        return BankAccountResponse.from(account, "PENDING_VERIFICATION", false);
     }
 
     @Transactional
@@ -110,19 +106,22 @@ public class SupplierPassportService {
         if ("REVOKED".equals(account.status())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "A revoked bank account cannot be verified");
         }
+        Instant now = Instant.now();
         if ("VERIFIED".equals(account.verificationStatus())) {
-            return BankAccountResponse.from(account);
+            return toResponseWithSyncStatus(actor.tenantId(), account, now);
         }
         if (account.createdBy() != null && account.createdBy().equals(actor.userId())) {
             throw new ResponseStatusException(
                     HttpStatus.FORBIDDEN, "The user who registered a bank account cannot verify it");
         }
 
-        Timestamp activatesAt = Timestamp.from(Instant.now().plusSeconds(coolingOffSeconds));
+        Timestamp activatesAt = Timestamp.from(now.plusSeconds(coolingOffSeconds));
         BankAccountRecord verified = supplierRepository.markBankAccountVerified(
                 actor.tenantId(), bankAccountId, actor.userId(), activatesAt);
         auditRepository.bankAccountVerified(actor.tenantId(), actor.userId(), verified);
-        return BankAccountResponse.from(verified);
+
+        enqueueAndDispatchBestEffort(actor.tenantId(), verified, "ACTIVE", now);
+        return toResponseWithSyncStatus(actor.tenantId(), verified, now);
     }
 
     @Transactional
@@ -141,10 +140,11 @@ public class SupplierPassportService {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT, "This account fingerprint already exists for the supplier");
         }
+        Instant now = Instant.now();
         auditRepository.bankAccountChanged(
                 actor.tenantId(), actor.userId(), existing.accountFingerprint(), existing.accountVersion(), updated);
-        pushBeneficiaryStateBestEffort(actor.tenantId(), updated, "PENDING");
-        return BankAccountResponse.from(updated);
+        enqueueAndDispatchBestEffort(actor.tenantId(), updated, "PENDING", now);
+        return toResponseWithSyncStatus(actor.tenantId(), updated, now);
     }
 
     @Transactional
@@ -153,23 +153,43 @@ public class SupplierPassportService {
         tenantContext.setTenant(actor.tenantId());
         BankAccountRecord existing = supplierRepository.findBankAccountByIdForUpdate(actor.tenantId(), bankAccountId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Bank account not found in tenant"));
+        Instant now = Instant.now();
         if ("REVOKED".equals(existing.status())) {
-            return BankAccountResponse.from(existing);
+            return toResponseWithSyncStatus(actor.tenantId(), existing, now);
         }
         BankAccountRecord revoked = supplierRepository.revokeBankAccount(actor.tenantId(), bankAccountId);
         auditRepository.bankAccountRevoked(
                 actor.tenantId(), actor.userId(), existing.accountVersion(), revoked, request.reason());
-        pushBeneficiaryStateBestEffort(actor.tenantId(), revoked, "REVOKED");
-        return BankAccountResponse.from(revoked);
+        enqueueAndDispatchBestEffort(actor.tenantId(), revoked, "REVOKED", now);
+        return toResponseWithSyncStatus(actor.tenantId(), revoked, now);
     }
 
-    private void pushBeneficiaryStateBestEffort(UUID tenantId, BankAccountRecord account, String status) {
-        if (gatewayRevocationPushService == null || signerResolver == null) {
+    @Transactional(readOnly = true)
+    public BankAccountResponse getBankAccountStatus(TenantActor actor, UUID bankAccountId) {
+        tenantContext.setTenant(actor.tenantId());
+        BankAccountRecord account = supplierRepository.findBankAccountByIdForUpdate(actor.tenantId(), bankAccountId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Bank account not found in tenant"));
+        return toResponseWithSyncStatus(actor.tenantId(), account, Instant.now());
+    }
+
+    private void enqueueAndDispatchBestEffort(UUID tenantId, BankAccountRecord account, String status, Instant now) {
+        if (syncOutboxService == null) {
             return;
         }
-        gatewayRevocationPushService.pushBeneficiaryUpdate(
-                tenantId, account.supplierId(), account.id(),
-                account.accountFingerprint(), account.accountVersion(), status,
-                Instant.now(), signerResolver.resolveForTenant(tenantId));
+        syncOutboxService.enqueueForTenantGateways(tenantId, account, status, now);
+        syncOutboxService.processPendingForAccount(tenantId, account.id(), 25, now);
+    }
+
+    private BankAccountResponse toResponseWithSyncStatus(UUID tenantId, BankAccountRecord account, Instant now) {
+        if (syncOutboxService == null) {
+            return BankAccountResponse.from(account, "UNKNOWN", false);
+        }
+        String expectedStatus = "REVOKED".equals(account.status())
+                ? "REVOKED"
+                : ("VERIFIED".equals(account.verificationStatus()) ? "ACTIVE" : "PENDING");
+        String syncStatus = syncOutboxService.syncStatusForAccount(
+                tenantId, account.id(), account.accountVersion(), expectedStatus);
+        boolean ready = BeneficiarySyncOutboxService.isPaymentReady(account, syncStatus, now);
+        return BankAccountResponse.from(account, syncStatus, ready);
     }
 }

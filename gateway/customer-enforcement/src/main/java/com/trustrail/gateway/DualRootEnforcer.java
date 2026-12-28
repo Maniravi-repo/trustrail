@@ -143,8 +143,11 @@ public class DualRootEnforcer {
         BigDecimal envAmount = parsePositiveAmount(requireEnvelopeText(action, "amount"));
         String envSupplierId = requireEnvelopeText(action, "supplierId");
         String envBankAccountId = requireEnvelopeText(action, "bankAccountId");
-        Integer envBeneficiaryAccountVersion = action.get("beneficiaryAccountVersion") instanceof Number n
-                ? n.intValue() : null;
+        int envBeneficiaryAccountVersion = requireEnvelopeInt(action, "beneficiaryAccountVersion");
+        if (envBeneficiaryAccountVersion <= 0) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "paymentEnvelope.action.beneficiaryAccountVersion must be positive");
+        }
         requireEnvelopeText(action, "invoiceReference");
         requireEnvelopeText(action, "normalizedInvoiceReference");
 
@@ -250,29 +253,36 @@ public class DualRootEnforcer {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Stale mandate revocation epoch");
         }
 
-        // 5b. Enforce control-plane-synced beneficiary lifecycle state (REVOKED / PENDING / changed).
-        ledger.findBeneficiaryState(expectedTenantId, envBankAccountId).ifPresent(state -> {
-            if ("REVOKED".equals(state.status())) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT,
-                        "Beneficiary bank account has been revoked; payment blocked");
-            }
-            if ("PENDING".equals(state.status())) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT,
-                        "Beneficiary bank account was changed and is pending verification; payment blocked");
-            }
-            if (!state.supplierId().equals(envSupplierId)) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT,
-                        "Beneficiary bank account supplier mismatch; payment blocked");
-            }
-            if (!state.accountFingerprint().equals(envBeneficiaryFingerprint)) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT,
-                        "Beneficiary bank-account fingerprint changed after authorization; payment blocked");
-            }
-            if (envBeneficiaryAccountVersion != null && state.accountVersion() > envBeneficiaryAccountVersion) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT,
-                        "Beneficiary bank-account version superseded after authorization; payment blocked");
-            }
-        });
+        // 5b. Fail-closed control-plane-synced beneficiary lifecycle enforcement (BEFORE consume & connector).
+        GatewayModels.BeneficiaryState benState = ledger.findBeneficiaryState(expectedTenantId, envBankAccountId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT,
+                        "Beneficiary bank account state is missing on gateway; failing closed"));
+        if (!"ACTIVE".equals(benState.status())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Beneficiary bank account is not ACTIVE (status=" + benState.status() + "); payment blocked");
+        }
+        if (!benState.supplierId().equals(envSupplierId)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Beneficiary bank account supplierId mismatch; payment blocked");
+        }
+        if (!benState.bankAccountId().equals(envBankAccountId)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Beneficiary bankAccountId mismatch; payment blocked");
+        }
+        if (!benState.accountFingerprint().equals(envBeneficiaryFingerprint)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Beneficiary bank-account fingerprint changed after authorization; payment blocked");
+        }
+        if (benState.accountVersion() != envBeneficiaryAccountVersion) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Beneficiary bank-account version mismatch (gateway=" + benState.accountVersion()
+                            + ", envelope=" + envBeneficiaryAccountVersion + "); payment blocked");
+        }
+        if (benState.activatesAtEpochSeconds() > nowEpoch) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Beneficiary bank account is still in cooling-off until epoch="
+                            + benState.activatesAtEpochSeconds() + "; payment blocked");
+        }
 
         // 6. Produce customer-owned co-signature over exact verified envelope fields.
         String coSignInput = "TRUSTRAIL:CEA:V1:" + jti + ":" + computedHash + ":"
@@ -397,13 +407,14 @@ public class DualRootEnforcer {
 
     public static String canonicalBeneficiaryUpdateInput(
             String gatewayId, String tenantId, String supplierId, String bankAccountId,
-            String accountFingerprint, int accountVersion, String status, long updatedAtEpochSeconds) {
+            String accountFingerprint, int accountVersion, String status,
+            long activatesAtEpochSeconds, long updatedAtEpochSeconds) {
         return "TRUSTRAIL:BENEFICIARY:V1:" + gatewayId + ":" + tenantId + ":" + supplierId + ":"
                 + bankAccountId + ":" + accountFingerprint + ":" + accountVersion + ":"
-                + status + ":" + updatedAtEpochSeconds;
+                + status + ":" + activatesAtEpochSeconds + ":" + updatedAtEpochSeconds;
     }
 
-    public GatewayModels.BeneficiaryState applyBeneficiaryUpdate(GatewayModels.BeneficiaryStatusUpdateRequest request) {
+    public GatewayModels.BeneficiaryAckResponse applyBeneficiaryUpdate(GatewayModels.BeneficiaryStatusUpdateRequest request) {
         if (cloudPublicKeyX509Base64 == null || cloudPublicKeyX509Base64.isBlank()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "Gateway cloud public key is not configured (failing closed)");
@@ -424,9 +435,9 @@ public class DualRootEnforcer {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "Beneficiary update gatewayId does not match this gateway");
         }
-        if (request.accountVersion() <= 0 || request.updatedAtEpochSeconds() < 0) {
+        if (request.accountVersion() <= 0 || request.activatesAtEpochSeconds() < 0 || request.updatedAtEpochSeconds() < 0) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
-                    "Beneficiary update accountVersion must be positive and timestamp non-negative");
+                    "Beneficiary update accountVersion must be positive and timestamps non-negative");
         }
         String normalizedStatus = request.status().trim().toUpperCase(java.util.Locale.ROOT);
         if (!"ACTIVE".equals(normalizedStatus) && !"PENDING".equals(normalizedStatus)
@@ -442,7 +453,8 @@ public class DualRootEnforcer {
         String canonical = canonicalBeneficiaryUpdateInput(
                 request.gatewayId().trim(), request.tenantId().trim(), request.supplierId().trim(),
                 request.bankAccountId().trim(), request.accountFingerprint().trim(),
-                request.accountVersion(), normalizedStatus, request.updatedAtEpochSeconds());
+                request.accountVersion(), normalizedStatus,
+                request.activatesAtEpochSeconds(), request.updatedAtEpochSeconds());
         if (!GatewaySigner.verifyEd25519(
                 cloudPublicKeyX509Base64,
                 canonical.getBytes(StandardCharsets.UTF_8),
@@ -453,13 +465,16 @@ public class DualRootEnforcer {
         GatewayModels.BeneficiaryState state = new GatewayModels.BeneficiaryState(
                 request.supplierId().trim(), request.bankAccountId().trim(),
                 request.accountFingerprint().trim(), request.accountVersion(),
-                normalizedStatus, request.updatedAtEpochSeconds());
+                normalizedStatus, request.activatesAtEpochSeconds(), request.updatedAtEpochSeconds());
         try {
             ledger.recordBeneficiaryState(request.tenantId().trim(), state);
         } catch (IllegalStateException rollback) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, rollback.getMessage());
         }
-        return state;
+        return new GatewayModels.BeneficiaryAckResponse(
+                request.gatewayId().trim(), request.tenantId().trim(),
+                state.supplierId(), state.bankAccountId(), state.accountFingerprint(),
+                state.accountVersion(), state.status(), state.activatesAtEpochSeconds(), true);
     }
 
     private static boolean isBlank(String value) {

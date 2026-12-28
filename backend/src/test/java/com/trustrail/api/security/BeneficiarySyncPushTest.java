@@ -39,7 +39,7 @@ class BeneficiarySyncPushTest {
     Path tempDir;
 
     @Test
-    void deliversEd25519SignedBeneficiaryRevocationOverMtlsAndEnforcesSsrf() throws Exception {
+    void deliversEd25519SignedBeneficiaryUpdateRequiresExplicitAckAndEnforcesSsrf() throws Exception {
         Path caKs = tempDir.resolve("ca.p12");
         Path caCert = tempDir.resolve("ca.cer");
         Path trustStore = tempDir.resolve("trust.p12");
@@ -59,7 +59,9 @@ class BeneficiarySyncPushTest {
         AtomicInteger hits = new AtomicInteger();
         AtomicReference<String> revHeader = new AtomicReference<>();
         AtomicReference<String> body = new AtomicReference<>();
-        HttpsServer server = startMtlsServer(serverKs, trustStore, hits, revHeader, body);
+        AtomicReference<String> responseBody = new AtomicReference<>("""
+                {"gatewayId":"gw-ben-1","tenantId":"tenant-a","supplierId":"sup-1","bankAccountId":"ba-1","accountFingerprint":"fp-v1","accountVersion":2,"status":"ACTIVE","activatesAtEpochSeconds":1700086400,"acknowledged":true}""");
+        HttpsServer server = startMtlsServer(serverKs, trustStore, hits, revHeader, body, responseBody);
         try {
             String url = "https://127.0.0.1:" + server.getAddress().getPort();
             ObjectMapper om = new ObjectMapper();
@@ -70,33 +72,39 @@ class BeneficiarySyncPushTest {
             GatewayRevocationPushService strictService = new GatewayRevocationPushService(
                     null, om, "rev-secret-1", mtls, true, new EndpointSecurityValidator(false, ""));
             assertFalse(strictService.deliverBeneficiaryUpdate(
-                    url, "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000000L, signer));
+                    url, "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "ACTIVE", 1700086400L, 1700000000L, signer));
             assertEquals(0, hits.get());
 
-            // 2. Loopback test harness delivers signed REVOKED payload over live TLS 1.3 mTLS.
+            // 2. Explicit matching acknowledgment succeeds over live TLS 1.3 mTLS and carries valid Ed25519 sig.
             GatewayRevocationPushService harness = new GatewayRevocationPushService(
                     null, om, "rev-secret-1", mtls, true, new EndpointSecurityValidator(true, ""));
-            assertTrue(harness.deliverBeneficiaryUpdate(
-                    url, "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000000L, signer));
+            GatewayRevocationPushService.DeliveryResult ok = harness.deliverBeneficiaryUpdateDetailed(
+                    url, "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "ACTIVE", 1700086400L, 1700000000L, signer);
+            assertTrue(ok.acknowledged());
             assertEquals(1, hits.get());
             assertEquals("rev-secret-1", revHeader.get());
 
             JsonNode sent = om.readTree(body.get());
-            assertEquals("gw-ben-1", sent.path("gatewayId").asText());
-            assertEquals("tenant-a", sent.path("tenantId").asText());
-            assertEquals("sup-1", sent.path("supplierId").asText());
-            assertEquals("ba-1", sent.path("bankAccountId").asText());
-            assertEquals("fp-v1", sent.path("accountFingerprint").asText());
-            assertEquals(2, sent.path("accountVersion").asInt());
-            assertEquals("REVOKED", sent.path("status").asText());
-            assertEquals("tenant-a-kms-k1", sent.path("keyId").asText());
-
+            assertEquals(1700086400L, sent.path("activatesAtEpochSeconds").asLong());
             String canonical = GatewayRevocationPushService.canonicalBeneficiaryUpdateInput(
-                    "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000000L);
+                    "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "ACTIVE", 1700086400L, 1700000000L);
             assertTrue(DecisionSigningService.verifyEd25519(
                     signer.publicKeyX509Base64(),
                     canonical.getBytes(StandardCharsets.UTF_8),
                     sent.path("signature").asText()));
+
+            // 3. Empty 200 OK body (no explicit acknowledgment) MUST be rejected!
+            responseBody.set("");
+            assertFalse(harness.deliverBeneficiaryUpdateDetailed(
+                    url, "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "ACTIVE", 1700086400L, 1700000000L, signer)
+                    .acknowledged());
+
+            // 4. Mismatched acknowledgment (wrong activatesAtEpochSeconds) MUST be rejected!
+            responseBody.set("""
+                    {"gatewayId":"gw-ben-1","tenantId":"tenant-a","supplierId":"sup-1","bankAccountId":"ba-1","accountFingerprint":"fp-v1","accountVersion":2,"status":"ACTIVE","activatesAtEpochSeconds":0,"acknowledged":true}""");
+            assertFalse(harness.deliverBeneficiaryUpdateDetailed(
+                    url, "gw-ben-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "ACTIVE", 1700086400L, 1700000000L, signer)
+                    .acknowledged());
         } finally {
             server.stop(0);
         }
@@ -104,7 +112,8 @@ class BeneficiarySyncPushTest {
 
     private static HttpsServer startMtlsServer(
             Path serverKeyStore, Path trustStore, AtomicInteger hits,
-            AtomicReference<String> revHeader, AtomicReference<String> body) throws Exception {
+            AtomicReference<String> revHeader, AtomicReference<String> body,
+            AtomicReference<String> responseBody) throws Exception {
         KeyStore ks = loadPkcs12(serverKeyStore);
         KeyStore ts = loadPkcs12(trustStore);
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
@@ -127,7 +136,14 @@ class BeneficiarySyncPushTest {
             hits.incrementAndGet();
             revHeader.set(exchange.getRequestHeaders().getFirst("X-Revocation-Auth"));
             body.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-            exchange.sendResponseHeaders(200, -1);
+            byte[] out = responseBody.get().getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            if (out.length == 0) {
+                exchange.sendResponseHeaders(200, -1);
+            } else {
+                exchange.sendResponseHeaders(200, out.length);
+                exchange.getResponseBody().write(out);
+            }
             exchange.close();
         });
         server.start();

@@ -2,6 +2,7 @@ package com.trustrail.gateway;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -12,7 +13,12 @@ import java.security.Signature;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -27,7 +33,7 @@ class BeneficiarySyncEnforcementTest {
     Path tempDir;
 
     @Test
-    void enforcesSignedBeneficiaryRevocationAndChangeWithPersistenceAndZeroConnectorCalls() throws Exception {
+    void enforcesAllPhase4BeneficiaryInvariantsAndZeroConnectorCalls() throws Exception {
         KeyPair cloudPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         KeyPair gwPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         String cloudPub = Base64.getEncoder().encodeToString(cloudPair.getPublic().getEncoded());
@@ -54,61 +60,150 @@ class BeneficiarySyncEnforcementTest {
             @Override public void confirm(String d, String r, String s, String k) { }
         };
 
+        long now = Instant.now().getEpochSecond();
+        long past = now - 60;
+        long future = now + 3600;
+
         try (DurableExecutionLedger ledger = new DurableExecutionLedger(ledgerFile.toString(), true)) {
             DualRootEnforcer enforcer = buildEnforcer(ledger, countingConnector, noopCloud, om, gwPriv, gwPub, cloudPub);
             enforcer.applyRevocation(new GatewayModels.RevocationUpdateRequest("gw-1", "tenant-a", "mnd-1", 1, 1));
 
-            // 1. Forged signature, wrong kid, wrong tenant, and wrong gatewayId MUST be rejected.
+            // 1. Missing beneficiary state MUST fail closed (409) with 0 connector calls.
+            GatewayModels.ExecutePaymentRequest missingStateReq = signedPaymentRequest(
+                    cloudPair, om, "jti-missing-1", "sup-1", "ba-never-synced", "fp-v1", 1);
+            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                    () -> enforcer.verifyAndExecute(missingStateReq)).getStatusCode());
+            assertEquals(0, connectorCalls.get());
+
+            // 2. Forged signature, wrong kid, wrong tenant, and wrong gatewayId MUST be rejected.
             GatewayModels.BeneficiaryStatusUpdateRequest validRevoke = signUpdate(
-                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000100L);
+                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 0L, now);
             assertEquals(HttpStatus.UNAUTHORIZED, assertThrows(ResponseStatusException.class,
                     () -> enforcer.applyBeneficiaryUpdate(new GatewayModels.BeneficiaryStatusUpdateRequest(
-                            "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000100L, "cloud-k1", "forged")))
+                            "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 0L, now, "cloud-k1", "forged")))
                     .getStatusCode());
             assertEquals(HttpStatus.UNAUTHORIZED, assertThrows(ResponseStatusException.class,
                     () -> enforcer.applyBeneficiaryUpdate(signUpdate(
-                            cloudPair, "wrong-kid", "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000100L)))
+                            cloudPair, "wrong-kid", "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 0L, now)))
                     .getStatusCode());
             assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class,
                     () -> enforcer.applyBeneficiaryUpdate(signUpdate(
-                            cloudPair, "cloud-k1", "gw-1", "tenant-OTHER", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000100L)))
+                            cloudPair, "cloud-k1", "gw-1", "tenant-OTHER", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 0L, now)))
                     .getStatusCode());
             assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class,
                     () -> enforcer.applyBeneficiaryUpdate(signUpdate(
-                            cloudPair, "cloud-k1", "gw-OTHER", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 1700000100L)))
+                            cloudPair, "cloud-k1", "gw-OTHER", "tenant-a", "sup-1", "ba-1", "fp-v1", 2, "REVOKED", 0L, now)))
                     .getStatusCode());
 
-            // 2. Apply signed PENDING change (v2, new fingerprint) -> blocks previously authorized v1 envelope!
+            // 3. Cooling-off NOT expired -> ACTIVE update acknowledged, payment BLOCKED (409), 0 connector calls.
+            GatewayModels.BeneficiaryAckResponse coolAck = enforcer.applyBeneficiaryUpdate(signUpdate(
+                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-cool", "fp-cool", 1, "ACTIVE", future, now));
+            assertTrue(coolAck.acknowledged());
+            assertEquals(future, coolAck.activatesAtEpochSeconds());
+            GatewayModels.ExecutePaymentRequest coolReq = signedPaymentRequest(
+                    cloudPair, om, "jti-cool-1", "sup-1", "ba-cool", "fp-cool", 1);
+            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                    () -> enforcer.verifyAndExecute(coolReq)).getStatusCode());
+            assertEquals(0, connectorCalls.get());
+
+            // 4. Wrong supplierId with valid fingerprint -> BLOCKED (409), 0 connector calls.
             enforcer.applyBeneficiaryUpdate(signUpdate(
-                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-2", "fp-v2", 2, "PENDING", 1700000200L));
+                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-ok", "fp-ok", 1, "ACTIVE", past, now));
+            GatewayModels.ExecutePaymentRequest wrongSupReq = signedPaymentRequest(
+                    cloudPair, om, "jti-wrong-sup", "sup-EVIL", "ba-ok", "fp-ok", 1);
+            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                    () -> enforcer.verifyAndExecute(wrongSupReq)).getStatusCode());
+            assertEquals(0, connectorCalls.get());
+
+            // 5. Idempotent exact duplicate ACTIVE update succeeds cleanly.
+            GatewayModels.BeneficiaryAckResponse dupAck = enforcer.applyBeneficiaryUpdate(signUpdate(
+                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-ok", "fp-ok", 1, "ACTIVE", past, now + 5));
+            assertTrue(dupAck.acknowledged());
+
+            // 6. Conflicting fingerprint at same version MUST fail closed (409).
+            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                    () -> enforcer.applyBeneficiaryUpdate(signUpdate(
+                            cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-ok", "fp-hijack", 1, "ACTIVE", past, now + 6)))
+                    .getStatusCode());
+
+            // 7. Old beneficiary (v1) rejected after account modification (v2 PENDING) -> 0 connector calls.
+            enforcer.applyBeneficiaryUpdate(signUpdate(
+                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-2", "fp-v2", 2, "PENDING", 0L, now));
             GatewayModels.ExecutePaymentRequest reqBa2V1 = signedPaymentRequest(
                     cloudPair, om, "jti-ba2-1", "sup-1", "ba-2", "fp-v1", 1);
             assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
                     () -> enforcer.verifyAndExecute(reqBa2V1)).getStatusCode());
             assertEquals(0, connectorCalls.get());
 
-            // 3. Stale rollback (v1 < v2) MUST be rejected (409).
+            // 8. Older accountVersion (v1) arriving after v2 MUST fail closed (409).
             assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
                     () -> enforcer.applyBeneficiaryUpdate(signUpdate(
-                            cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-2", "fp-v1", 1, "ACTIVE", 1700000300L)))
+                            cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-2", "fp-v1", 1, "ACTIVE", past, now + 10)))
                     .getStatusCode());
 
-            // 4. Apply valid signed REVOKED on ba-1.
-            GatewayModels.BeneficiaryState revoked = enforcer.applyBeneficiaryUpdate(validRevoke);
-            assertEquals("REVOKED", revoked.status());
-
-            // 5. Attempting to revert REVOKED -> ACTIVE (even at higher version) MUST fail (409).
+            // 9. Apply valid signed REVOKED on ba-1; replayed ACTIVE after REVOKED (even higher version) MUST fail (409).
+            GatewayModels.BeneficiaryAckResponse revAck = enforcer.applyBeneficiaryUpdate(validRevoke);
+            assertTrue(revAck.acknowledged());
+            assertEquals("REVOKED", revAck.status());
             assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
                     () -> enforcer.applyBeneficiaryUpdate(signUpdate(
-                            cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 3, "ACTIVE", 1700000400L)))
+                            cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-1", "fp-v1", 3, "ACTIVE", past, now + 20)))
                     .getStatusCode());
+
+            // 10. Concurrent verification/revocation/payment race on ba-race: once revoked, no payment succeeds.
+            enforcer.applyBeneficiaryUpdate(signUpdate(
+                    cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-race", "fp-race", 1, "ACTIVE", past, now));
+            AtomicInteger racePayments = new AtomicInteger();
+            FinanceConnector raceConnector = new FinanceConnector() {
+                @Override public GatewayModels.ExecutionOutcome execute(
+                        String jti, String ref, BigDecimal amt, String ccy, String fp, String in, String sig) {
+                    racePayments.incrementAndGet();
+                    return new GatewayModels.ExecutionOutcome("SUCCEEDED", ref, "ok");
+                }
+                @Override public String queryStatus(String ref) { return "UNKNOWN"; }
+            };
+            DualRootEnforcer raceEnforcer = buildEnforcer(ledger, raceConnector, noopCloud, om, gwPriv, gwPub, cloudPub);
+            raceEnforcer.applyRevocation(new GatewayModels.RevocationUpdateRequest("gw-1", "tenant-a", "mnd-1", 1, 1));
+            try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+                List<Callable<Void>> tasks = List.of(
+                        () -> {
+                            try {
+                                raceEnforcer.applyBeneficiaryUpdate(signUpdate(
+                                        cloudPair, "cloud-k1", "gw-1", "tenant-a", "sup-1", "ba-race", "fp-race", 2, "REVOKED", 0L, now + 1));
+                            } catch (Exception ignored) { }
+                            return null;
+                        },
+                        () -> {
+                            try {
+                                raceEnforcer.verifyAndExecute(signedPaymentRequest(
+                                        cloudPair, om, "jti-race-1", "sup-1", "ba-race", "fp-race", 1));
+                            } catch (ResponseStatusException ignored) { }
+                            return null;
+                        },
+                        () -> {
+                            try {
+                                raceEnforcer.verifyAndExecute(signedPaymentRequest(
+                                        cloudPair, om, "jti-race-2", "sup-1", "ba-race", "fp-race", 1));
+                            } catch (ResponseStatusException ignored) { }
+                            return null;
+                        });
+                for (Future<Void> f : pool.invokeAll(tasks)) {
+                    f.get();
+                }
+            }
+            // After race settles, ba-race MUST be REVOKED and subsequent payments MUST fail with 0 extra calls.
+            int afterRace = racePayments.get();
+            assertEquals("REVOKED", ledger.findBeneficiaryState("tenant-a", "ba-race").orElseThrow().status());
+            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                    () -> raceEnforcer.verifyAndExecute(signedPaymentRequest(
+                            cloudPair, om, "jti-race-after", "sup-1", "ba-race", "fp-race", 1))).getStatusCode());
+            assertEquals(afterRace, racePayments.get());
         }
 
-        // 6. Restart gateway from durable ledger file -> REVOKED state persists and blocks payment with 0 connector calls!
+        // 11. Restart gateway from durable ledger file -> REVOKED persists and blocks payment with 0 connector calls.
         try (DurableExecutionLedger restartedLedger = new DurableExecutionLedger(ledgerFile.toString(), false)) {
             DualRootEnforcer restarted = buildEnforcer(restartedLedger, countingConnector, noopCloud, om, gwPriv, gwPub, cloudPub);
             restarted.applyRevocation(new GatewayModels.RevocationUpdateRequest("gw-1", "tenant-a", "mnd-1", 1, 1));
-
             GatewayModels.ExecutePaymentRequest reqRevoked = signedPaymentRequest(
                     cloudPair, om, "jti-rev-1", "sup-1", "ba-1", "fp-v1", 1);
             assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
@@ -132,15 +227,16 @@ class BeneficiarySyncEnforcementTest {
 
     private static GatewayModels.BeneficiaryStatusUpdateRequest signUpdate(
             KeyPair cloudPair, String keyId, String gwId, String tenantId, String supplierId,
-            String bankAccountId, String fingerprint, int version, String status, long ts) throws Exception {
+            String bankAccountId, String fingerprint, int version, String status,
+            long activatesAt, long ts) throws Exception {
         String canonical = DualRootEnforcer.canonicalBeneficiaryUpdateInput(
-                gwId, tenantId, supplierId, bankAccountId, fingerprint, version, status, ts);
+                gwId, tenantId, supplierId, bankAccountId, fingerprint, version, status, activatesAt, ts);
         Signature s = Signature.getInstance("Ed25519");
         s.initSign(cloudPair.getPrivate());
         s.update(canonical.getBytes(StandardCharsets.UTF_8));
         String sig = Base64.getUrlEncoder().withoutPadding().encodeToString(s.sign());
         return new GatewayModels.BeneficiaryStatusUpdateRequest(
-                gwId, tenantId, supplierId, bankAccountId, fingerprint, version, status, ts, keyId, sig);
+                gwId, tenantId, supplierId, bankAccountId, fingerprint, version, status, activatesAt, ts, keyId, sig);
     }
 
     private static GatewayModels.ExecutePaymentRequest signedPaymentRequest(

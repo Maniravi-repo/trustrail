@@ -22,10 +22,15 @@ public class SupplierController {
 
     private final TenantActorResolver actorResolver;
     private final SupplierPassportService supplierService;
+    private final BeneficiarySyncOutboxService syncOutboxService;
 
-    public SupplierController(TenantActorResolver actorResolver, SupplierPassportService supplierService) {
+    public SupplierController(
+            TenantActorResolver actorResolver,
+            SupplierPassportService supplierService,
+            BeneficiarySyncOutboxService syncOutboxService) {
         this.actorResolver = actorResolver;
         this.supplierService = supplierService;
+        this.syncOutboxService = syncOutboxService;
     }
 
     @GetMapping("/suppliers")
@@ -88,5 +93,40 @@ public class SupplierController {
         TenantActor actor = actorResolver.requireActor(tenantId);
         actor.requireAnyRole("ADMIN", "FINANCE");
         return supplierService.revokeBankAccount(actor, bankAccountId, request);
+    }
+
+    @GetMapping("/bank-accounts/{bankAccountId}/sync-status")
+    public java.util.Map<String, Object> bankAccountSyncStatus(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @PathVariable UUID bankAccountId) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        actor.requireAnyRole("ADMIN", "FINANCE", "AUDITOR");
+        BankAccountResponse account = supplierService.getBankAccountStatus(actor, bankAccountId);
+        return java.util.Map.of(
+                "bankAccount", account,
+                "outbox", syncOutboxService.listByAccount(actor.tenantId(), bankAccountId),
+                "deadLetterCount", syncOutboxService.deadLetterCount(actor.tenantId()));
+    }
+
+    @PostMapping("/beneficiary-sync/outbox/dispatch")
+    public java.util.Map<String, Integer> dispatchBeneficiarySyncOutbox(
+            @RequestHeader("X-Tenant-ID") UUID tenantId) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        actor.requireAnyRole("ADMIN", "FINANCE");
+        return syncOutboxService.processPending(actor.tenantId(), 25, java.time.Instant.now());
+    }
+
+    @PostMapping("/beneficiary-sync/outbox/{outboxId}/requeue")
+    public java.util.Map<String, Object> requeueBeneficiarySyncDeadLetter(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @PathVariable UUID outboxId) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        actor.requireAnyRole("ADMIN");
+        boolean requeued = syncOutboxService.requeueDeadLetter(actor.tenantId(), outboxId);
+        if (!requeued) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.CONFLICT, "Outbox record not found or not DEAD_LETTER");
+        }
+        return java.util.Map.of("requeued", true, "outboxId", outboxId);
     }
 }
