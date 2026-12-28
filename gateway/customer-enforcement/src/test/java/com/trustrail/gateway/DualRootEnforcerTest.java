@@ -214,22 +214,28 @@ class DualRootEnforcerTest {
     void productionConfigValidatorEnforcesHttpsMtlsPostgresKeysAndTokenSeparation() {
         GatewayProductionConfigValidator invalid = new GatewayProductionConfigValidator(
                 true, "file", true, true, false,
-                "http://insecure-cloud", "", "", "", "same-token", "same-token", 0, "none", false);
+                "http://insecure-cloud", "", "", "", "same-token", "same-token", 0, "none", false,
+                false, false, "", "", "", "", null);
         List<String> violations = invalid.collectViolations();
-        assertTrue(violations.size() >= 8);
+        assertTrue(violations.size() >= 10);
         assertThrows(IllegalStateException.class, invalid::validate);
 
-        GatewayProductionConfigValidator valid = new GatewayProductionConfigValidator(
+        // Production config with scheduler disabled or outbound mTLS disabled must fail closed.
+        GatewayProductionConfigValidator missingSchedulerAndMtls = new GatewayProductionConfigValidator(
                 true, "postgres", false, false, true,
                 "https://cloud.trustrail.example", "pubkey-base64", "trustrail-prod", "tenant-prod",
-                "exec-secret-1", "rev-secret-2", 30, "need", true);
-        assertTrue(valid.collectViolations().isEmpty());
-        valid.validate();
+                "exec-secret-1", "rev-secret-2", 30, "need", true,
+                false, false, "", "", "", "", null);
+        List<String> missingViolations = missingSchedulerAndMtls.collectViolations();
+        assertTrue(missingViolations.stream().anyMatch(m -> m.contains("scheduler-enabled")));
+        assertTrue(missingViolations.stream().anyMatch(m -> m.contains("mtls.enabled")));
+        assertThrows(IllegalStateException.class, missingSchedulerAndMtls::validate);
 
         // Non-production skips enforcement cleanly.
         GatewayProductionConfigValidator dev = new GatewayProductionConfigValidator(
                 false, "file", true, true, false,
-                "", "", "", "", "", "", 0, "none", false);
+                "", "", "", "", "", "", 0, "none", false,
+                false, false, "", "", "", "", null);
         dev.validate();
     }
 

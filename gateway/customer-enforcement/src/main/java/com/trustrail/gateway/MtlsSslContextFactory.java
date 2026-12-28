@@ -9,6 +9,7 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.Collections;
+import java.util.Date;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.KeyManagerFactory;
@@ -78,13 +79,21 @@ public class MtlsSslContextFactory {
             return null;
         }
         try {
+            if (!Files.isRegularFile(keyStorePath) || !Files.isReadable(keyStorePath)) {
+                throw new IllegalStateException("Client keystore is missing or unreadable: " + keyStorePath);
+            }
+            if (!Files.isRegularFile(trustStorePath) || !Files.isReadable(trustStorePath)) {
+                throw new IllegalStateException("CA truststore is missing or unreadable: " + trustStorePath);
+            }
             long ksMtime = Files.getLastModifiedTime(keyStorePath).toMillis();
+            long ksSize = Files.size(keyStorePath);
             long tsMtime = Files.getLastModifiedTime(trustStorePath).toMillis();
+            long tsSize = Files.size(trustStorePath);
             KeyStore keyStore = loadPkcs12(keyStorePath, keyStorePassword);
             KeyStore trustStore = loadPkcs12(trustStorePath, trustStorePassword);
 
-            validateCertificates(keyStore, "client keystore");
-            validateCertificates(trustStore, "CA truststore");
+            validateCertificates(keyStore, "client keystore", true);
+            validateCertificates(trustStore, "CA truststore", false);
 
             KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(keyStore, keyStorePassword);
@@ -93,7 +102,7 @@ public class MtlsSslContextFactory {
 
             SSLContext ctx = SSLContext.getInstance("TLSv1.3");
             ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
-            cached.set(new CachedContext(ctx, ksMtime, tsMtime));
+            cached.set(new CachedContext(ctx, ksMtime, ksSize, tsMtime, tsSize));
             return ctx;
         } catch (IllegalStateException exception) {
             throw exception;
@@ -105,14 +114,16 @@ public class MtlsSslContextFactory {
     private boolean filesChanged(CachedContext current) {
         try {
             return Files.getLastModifiedTime(keyStorePath).toMillis() != current.keyStoreMtime()
-                    || Files.getLastModifiedTime(trustStorePath).toMillis() != current.trustStoreMtime();
+                    || Files.size(keyStorePath) != current.keyStoreSize()
+                    || Files.getLastModifiedTime(trustStorePath).toMillis() != current.trustStoreMtime()
+                    || Files.size(trustStorePath) != current.trustStoreSize();
         } catch (Exception exception) {
             return true;
         }
     }
 
     private static KeyStore loadPkcs12(Path path, char[] password) throws Exception {
-        if (!Files.isReadable(path)) {
+        if (!Files.isRegularFile(path) || !Files.isReadable(path)) {
             throw new IllegalStateException("PKCS#12 store is missing or unreadable: " + path);
         }
         KeyStore ks = KeyStore.getInstance("PKCS12");
@@ -122,22 +133,46 @@ public class MtlsSslContextFactory {
         return ks;
     }
 
-    private static void validateCertificates(KeyStore store, String label) throws Exception {
+    private static void validateCertificates(KeyStore store, String label, boolean requirePrivateKeyEntry) throws Exception {
         int checked = 0;
-        Instant now = Instant.now();
+        int keyEntries = 0;
+        Date now = Date.from(Instant.now());
         for (String alias : Collections.list(store.aliases())) {
+            boolean isKeyEntry = store.isKeyEntry(alias);
+            if (isKeyEntry) {
+                keyEntries++;
+            }
             Certificate cert = store.getCertificate(alias);
             if (cert instanceof X509Certificate x509) {
-                if (now.isBefore(x509.getNotBefore().toInstant())
-                        || now.isAfter(x509.getNotAfter().toInstant())) {
+                try {
+                    x509.checkValidity(now);
+                } catch (Exception exception) {
                     throw new IllegalStateException(
-                            "Expired or not-yet-valid X.509 certificate in " + label + " (alias=" + alias + ")");
+                            "Expired or not-yet-valid X.509 certificate in " + label + " (alias=" + alias + ")",
+                            exception);
                 }
                 checked++;
+            }
+            Certificate[] chain = store.getCertificateChain(alias);
+            if (chain != null) {
+                for (Certificate chainCert : chain) {
+                    if (chainCert instanceof X509Certificate x509Chain) {
+                        try {
+                            x509Chain.checkValidity(now);
+                        } catch (Exception exception) {
+                            throw new IllegalStateException(
+                                    "Expired or not-yet-valid X.509 chain certificate in " + label + " (alias=" + alias + ")",
+                                    exception);
+                        }
+                    }
+                }
             }
         }
         if (checked == 0) {
             throw new IllegalStateException("No X.509 certificates found in " + label);
+        }
+        if (requirePrivateKeyEntry && keyEntries == 0) {
+            throw new IllegalStateException("No private key entry found in " + label);
         }
     }
 
@@ -145,5 +180,10 @@ public class MtlsSslContextFactory {
         return (value == null || value.isBlank()) ? null : Path.of(value.trim());
     }
 
-    private record CachedContext(SSLContext sslContext, long keyStoreMtime, long trustStoreMtime) { }
+    private record CachedContext(
+            SSLContext sslContext,
+            long keyStoreMtime,
+            long keyStoreSize,
+            long trustStoreMtime,
+            long trustStoreSize) { }
 }

@@ -10,17 +10,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import javax.net.ssl.SSLContext;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 /**
- * Best-effort authenticated push of tenant/mandate revocation epoch bumps to
+ * Authenticated HTTPS/mTLS push of tenant/mandate revocation epoch bumps to
  * active registered customer gateways (F-10), updating last_synced_epoch and
- * last_heartbeat_at on success.
+ * last_heartbeat_at on success. Rejects all non-HTTPS gateway endpoints.
  */
 @Service
 public class GatewayRevocationPushService {
@@ -31,16 +34,62 @@ public class GatewayRevocationPushService {
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
     private final String gatewayAuthToken;
-    private final HttpClient httpClient;
+    private final RevocationMtlsSslContextFactory mtlsFactory;
+    private volatile HttpClient httpClient;
+    private volatile SSLContext activeSslContext;
 
     public GatewayRevocationPushService(
             JdbcTemplate jdbcTemplate,
             ObjectMapper objectMapper,
-            @Value("${trustrail.gateway.push-auth-token:}") String gatewayAuthToken) {
+            String gatewayAuthToken) {
+        this(jdbcTemplate, objectMapper, gatewayAuthToken, null, false);
+    }
+
+    @Autowired
+    public GatewayRevocationPushService(
+            JdbcTemplate jdbcTemplate,
+            ObjectMapper objectMapper,
+            @Value("${trustrail.gateway.push-auth-token:}") String gatewayAuthToken,
+            RevocationMtlsSslContextFactory mtlsFactory,
+            @Value("${trustrail.gateway.push-mtls.required:false}") boolean requireMtls) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
         this.gatewayAuthToken = gatewayAuthToken == null ? "" : gatewayAuthToken;
-        this.httpClient = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+        this.mtlsFactory = mtlsFactory;
+        if (requireMtls && (mtlsFactory == null || !mtlsFactory.isEnabled())) {
+            throw new IllegalStateException(
+                    "Outbound mTLS is required for gateway revocation pushes (failing closed)");
+        }
+        if (!this.gatewayAuthToken.isBlank() && (mtlsFactory == null || !mtlsFactory.isEnabled())) {
+            LOGGER.warn("Gateway revocation push token is configured without outbound mTLS; "
+                    + "enable trustrail.gateway.push-mtls.enabled=true in production");
+        }
+        SSLContext ctx = mtlsFactory == null ? null : mtlsFactory.currentContext();
+        this.activeSslContext = ctx;
+        this.httpClient = buildClient(ctx);
+    }
+
+    private HttpClient clientForCurrentCert() {
+        if (mtlsFactory != null && mtlsFactory.isEnabled()) {
+            SSLContext latest = mtlsFactory.currentContext();
+            if (latest != activeSslContext) {
+                synchronized (this) {
+                    if (latest != activeSslContext) {
+                        activeSslContext = latest;
+                        httpClient = buildClient(latest);
+                    }
+                }
+            }
+        }
+        return httpClient;
+    }
+
+    private static HttpClient buildClient(SSLContext sslContext) {
+        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(TIMEOUT);
+        if (sslContext != null) {
+            builder.sslContext(sslContext);
+        }
+        return builder.build();
     }
 
     public int pushRevocation(UUID tenantId, long tenantEpoch, String mandateId, long mandateEpoch) {
@@ -71,12 +120,19 @@ public class GatewayRevocationPushService {
 
     boolean deliver(String baseUrl, String gatewayId, String tenantId, long tenantEpoch, String mandateId, long mandateEpoch) {
         try {
-            URI uri = URI.create(baseUrl + "/gateway/v1/revocations");
-            if (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme())) {
+            if (baseUrl == null || baseUrl.isBlank() || gatewayId == null || gatewayId.isBlank()) {
+                return false;
+            }
+            URI uri = URI.create(baseUrl.trim().replaceAll("/+$", "") + "/gateway/v1/revocations");
+            if (uri.getScheme() == null
+                    || !"https".equalsIgnoreCase(uri.getScheme())
+                    || uri.getHost() == null
+                    || uri.getHost().isBlank()) {
+                LOGGER.warn("Gateway revocation push rejected non-HTTPS or invalid endpoint: {}", baseUrl);
                 return false;
             }
             String json = objectMapper.writeValueAsString(Map.of(
-                    "gatewayId", gatewayId,
+                    "gatewayId", gatewayId.trim(),
                     "tenantId", tenantId,
                     "mandateId", mandateId == null ? "" : mandateId,
                     "tenantEpoch", tenantEpoch,
@@ -87,7 +143,7 @@ public class GatewayRevocationPushService {
                     .header("X-Revocation-Auth", gatewayAuthToken)
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
-            HttpResponse<Void> response = httpClient.send(request, HttpResponse.BodyHandlers.discarding());
+            HttpResponse<Void> response = clientForCurrentCert().send(request, HttpResponse.BodyHandlers.discarding());
             return response.statusCode() >= 200 && response.statusCode() < 300;
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();

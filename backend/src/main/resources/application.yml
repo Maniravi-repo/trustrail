@@ -36,6 +36,13 @@ trustrail:
     webhook-secret: ${TRUSTRAIL_ALERT_WEBHOOK_SECRET:}
   gateway:
     push-auth-token: ${TRUSTRAIL_GATEWAY_PUSH_AUTH_TOKEN:}
+    push-mtls:
+      enabled: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_ENABLED:false}
+      required: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_REQUIRED:false}
+      key-store-path: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_KEY_STORE_PATH:}
+      key-store-password: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_KEY_STORE_PASSWORD:}
+      trust-store-path: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_TRUST_STORE_PATH:}
+      trust-store-password: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_TRUST_STORE_PASSWORD:}
 
 management:
   endpoints:

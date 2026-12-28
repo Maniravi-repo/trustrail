@@ -75,6 +75,7 @@ public class GatewayRegistryController {
         TenantActor actor = actorResolver.requireActor(tenantId);
         actor.requireAnyRole("ADMIN");
         tenantContext.setTenant(actor.tenantId());
+        String normalizedEndpoint = normalizeAndValidateEndpointUrl(request.endpointUrl());
         UUID id;
         try {
             id = jdbcTemplate.queryForObject("""
@@ -82,7 +83,7 @@ public class GatewayRegistryController {
                     VALUES (?, ?, ?, ?, ?)
                     RETURNING id
                     """, UUID.class, actor.tenantId(), request.gatewayId().trim(),
-                    request.name().trim(), request.endpointUrl(), actor.userId());
+                    request.name().trim(), normalizedEndpoint, actor.userId());
         } catch (DuplicateKeyException exception) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Gateway ID already registered in tenant");
         }
@@ -114,5 +115,25 @@ public class GatewayRegistryController {
         auditChainWriter.append(actor.tenantId(), actor.userId(),
                 "GATEWAY_DISABLED", "GATEWAY", gatewayRowId, Map.of("status", "DISABLED"));
         return Map.of("id", gatewayRowId, "status", "DISABLED");
+    }
+
+    private static String normalizeAndValidateEndpointUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return null;
+        }
+        String trimmed = rawUrl.trim().replaceAll("/+$", "");
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Gateway endpointUrl is not a valid URI");
+        }
+        if (uri.getScheme() == null
+                || !"https".equalsIgnoreCase(uri.getScheme())
+                || uri.getHost() == null
+                || uri.getHost().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Gateway endpointUrl must use https://");
+        }
+        return trimmed;
     }
 }

@@ -2,15 +2,19 @@ package com.trustrail.gateway;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
  * Startup fail-closed guard enforcing production security invariants:
  * - HTTPS-only cloud communication
- * - mTLS client authentication (server.ssl.client-auth=need)
+ * - Inbound mTLS client authentication (server.ssl.client-auth=need)
+ * - Outbound mTLS enabled with valid client keystore and CA truststore
+ * - Automatic outbox scheduler enabled
  * - PostgreSQL durable HA ledger (no file mode)
  * - No ephemeral signing keys
  * - Mandatory cloud consumption/confirmation sync
@@ -34,7 +38,15 @@ public class GatewayProductionConfigValidator {
     private final long maxRevocationStalenessSeconds;
     private final String sslClientAuth;
     private final boolean sslEnabled;
+    private final boolean outboxSchedulerEnabled;
+    private final boolean outboundMtlsEnabled;
+    private final String mtlsKeyStorePath;
+    private final String mtlsKeyStorePassword;
+    private final String mtlsTrustStorePath;
+    private final String mtlsTrustStorePassword;
+    private final MtlsSslContextFactory mtlsSslContextFactory;
 
+    @Autowired
     public GatewayProductionConfigValidator(
             @Value("${trustrail.gateway.production-mode:false}") boolean productionMode,
             @Value("${trustrail.gateway.ledger-mode:file}") String ledgerMode,
@@ -49,7 +61,14 @@ public class GatewayProductionConfigValidator {
             @Value("${trustrail.gateway.revocation-auth-token:}") String revocationAuthToken,
             @Value("${trustrail.gateway.max-revocation-staleness-seconds:30}") long maxRevocationStalenessSeconds,
             @Value("${server.ssl.client-auth:none}") String sslClientAuth,
-            @Value("${server.ssl.enabled:false}") boolean sslEnabled) {
+            @Value("${server.ssl.enabled:false}") boolean sslEnabled,
+            @Value("${trustrail.gateway.outbox.scheduler-enabled:false}") boolean outboxSchedulerEnabled,
+            @Value("${trustrail.gateway.mtls.enabled:false}") boolean outboundMtlsEnabled,
+            @Value("${trustrail.gateway.mtls.key-store-path:}") String mtlsKeyStorePath,
+            @Value("${trustrail.gateway.mtls.key-store-password:}") String mtlsKeyStorePassword,
+            @Value("${trustrail.gateway.mtls.trust-store-path:}") String mtlsTrustStorePath,
+            @Value("${trustrail.gateway.mtls.trust-store-password:}") String mtlsTrustStorePassword,
+            MtlsSslContextFactory mtlsSslContextFactory) {
         this.productionMode = productionMode;
         this.ledgerMode = ledgerMode;
         this.allowEphemeralFileLedger = allowEphemeralFileLedger;
@@ -64,6 +83,13 @@ public class GatewayProductionConfigValidator {
         this.maxRevocationStalenessSeconds = maxRevocationStalenessSeconds;
         this.sslClientAuth = sslClientAuth;
         this.sslEnabled = sslEnabled;
+        this.outboxSchedulerEnabled = outboxSchedulerEnabled;
+        this.outboundMtlsEnabled = outboundMtlsEnabled;
+        this.mtlsKeyStorePath = mtlsKeyStorePath;
+        this.mtlsKeyStorePassword = mtlsKeyStorePassword;
+        this.mtlsTrustStorePath = mtlsTrustStorePath;
+        this.mtlsTrustStorePassword = mtlsTrustStorePassword;
+        this.mtlsSslContextFactory = mtlsSslContextFactory;
     }
 
     @PostConstruct
@@ -92,11 +118,43 @@ public class GatewayProductionConfigValidator {
         if (!requireCloudSync) {
             v.add("require-cloud-sync must be true in production");
         }
-        if (cloudBaseUrl == null || !cloudBaseUrl.trim().toLowerCase(java.util.Locale.ROOT).startsWith("https://")) {
+        if (!outboxSchedulerEnabled) {
+            v.add("trustrail.gateway.outbox.scheduler-enabled must be true in production");
+        }
+        if (cloudBaseUrl == null || !cloudBaseUrl.trim().toLowerCase(Locale.ROOT).startsWith("https://")) {
             v.add("cloud-base-url must use https:// in production");
         }
         if (!sslEnabled || !"need".equalsIgnoreCase(sslClientAuth)) {
-            v.add("mTLS is required in production (server.ssl.enabled=true and server.ssl.client-auth=need)");
+            v.add("inbound mTLS is required in production (server.ssl.enabled=true and server.ssl.client-auth=need)");
+        }
+        if (!outboundMtlsEnabled) {
+            v.add("trustrail.gateway.mtls.enabled must be true in production");
+        } else {
+            boolean hasPathsAndPasswords = true;
+            if (isBlank(mtlsKeyStorePath) || isBlank(mtlsKeyStorePassword)) {
+                v.add("trustrail.gateway.mtls.key-store-path and key-store-password must be configured in production");
+                hasPathsAndPasswords = false;
+            }
+            if (isBlank(mtlsTrustStorePath) || isBlank(mtlsTrustStorePassword)) {
+                v.add("trustrail.gateway.mtls.trust-store-path and trust-store-password must be configured in production");
+                hasPathsAndPasswords = false;
+            }
+            if (hasPathsAndPasswords) {
+                try {
+                    if (mtlsSslContextFactory != null && mtlsSslContextFactory.isEnabled()) {
+                        mtlsSslContextFactory.reload();
+                    } else {
+                        new MtlsSslContextFactory(
+                                true,
+                                mtlsKeyStorePath,
+                                mtlsKeyStorePassword,
+                                mtlsTrustStorePath,
+                                mtlsTrustStorePassword);
+                    }
+                } catch (IllegalStateException exception) {
+                    v.add("outbound mTLS stores invalid in production: " + exception.getMessage());
+                }
+            }
         }
         if (isBlank(cloudPublicKey)) {
             v.add("cloud-public-key-x509-base64 must be pinned in production");

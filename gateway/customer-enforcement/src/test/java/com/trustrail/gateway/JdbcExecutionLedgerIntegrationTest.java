@@ -131,7 +131,8 @@ class JdbcExecutionLedgerIntegrationTest {
             }
         };
         OutboxWorker workerAfterRestart = new OutboxWorker(outboxAfterRestart, recoveredCloud);
-        assertEquals(1, workerAfterRestart.runOnce(10, now.plusSeconds(10), 30));
+        OutboxScheduler schedulerAfterRestart = new OutboxScheduler(workerAfterRestart, outboxAfterRestart, 10);
+        schedulerAfterRestart.tick();
         assertEquals("SENT", outboxAfterRestart.find(jti).orElseThrow().status());
         assertEquals(Set.of("gw-cnf-" + jti + "-SUCCEEDED"), seenKeys);
 
@@ -353,7 +354,7 @@ class JdbcExecutionLedgerIntegrationTest {
         assertEquals("PENDING", outbox.find(jti).orElseThrow().status());
         assertEquals(0, worker.runOnce(10, now.plusSeconds(60), 1));
 
-        // Simulate restart: new outbox instance sees DEAD_LETTER record and count.
+        // Simulate restart: new outbox instance sees DEAD_LETTER record and OutboxScheduler emits CRITICAL alert.
         JdbcConfirmationOutbox afterRestart = new JdbcConfirmationOutbox(jdbc);
         assertEquals(1L, afterRestart.countDeadLetter());
         assertEquals(0L, afterRestart.countPending());
@@ -361,6 +362,22 @@ class JdbcExecutionLedgerIntegrationTest {
         assertEquals(1, dlq.size());
         assertEquals(jti, dlq.getFirst().jti());
         assertEquals("DEAD_LETTER", dlq.getFirst().status());
+
+        ch.qos.logback.classic.Logger logger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(OutboxScheduler.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            new OutboxScheduler(new OutboxWorker(afterRestart, alwaysDown), afterRestart, 10).tick();
+            assertTrue(appender.list.stream().anyMatch(e ->
+                    e.getLevel() == ch.qos.logback.classic.Level.ERROR
+                            && e.getFormattedMessage().contains("CRITICAL")
+                            && e.getFormattedMessage().contains("DEAD_LETTER")));
+        } finally {
+            logger.detachAppender(appender);
+        }
     }
 
     private static Map<String, Object> envelope(
