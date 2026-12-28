@@ -1,0 +1,121 @@
+package com.trustrail.gateway;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+/**
+ * Startup fail-closed guard enforcing production security invariants:
+ * - HTTPS-only cloud communication
+ * - mTLS client authentication (server.ssl.client-auth=need)
+ * - PostgreSQL durable HA ledger (no file mode)
+ * - No ephemeral signing keys
+ * - Mandatory cloud consumption/confirmation sync
+ * - Separate auth tokens for execution and revocation endpoints
+ * - Bounded revocation heartbeat staleness window
+ */
+@Component
+public class GatewayProductionConfigValidator {
+
+    private final boolean productionMode;
+    private final String ledgerMode;
+    private final boolean allowEphemeralFileLedger;
+    private final boolean allowEphemeralSigningKey;
+    private final boolean requireCloudSync;
+    private final String cloudBaseUrl;
+    private final String cloudPublicKey;
+    private final String expectedIssuer;
+    private final String expectedTenantId;
+    private final String authToken;
+    private final String revocationAuthToken;
+    private final long maxRevocationStalenessSeconds;
+    private final String sslClientAuth;
+    private final boolean sslEnabled;
+
+    public GatewayProductionConfigValidator(
+            @Value("${trustrail.gateway.production-mode:false}") boolean productionMode,
+            @Value("${trustrail.gateway.ledger-mode:file}") String ledgerMode,
+            @Value("${trustrail.gateway.allow-ephemeral-file-ledger:false}") boolean allowEphemeralFileLedger,
+            @Value("${trustrail.gateway.allow-ephemeral-signing-key:false}") boolean allowEphemeralSigningKey,
+            @Value("${trustrail.gateway.require-cloud-sync:true}") boolean requireCloudSync,
+            @Value("${trustrail.gateway.cloud-base-url:}") String cloudBaseUrl,
+            @Value("${trustrail.gateway.cloud-public-key-x509-base64:}") String cloudPublicKey,
+            @Value("${trustrail.gateway.expected-issuer:}") String expectedIssuer,
+            @Value("${trustrail.gateway.expected-tenant-id:}") String expectedTenantId,
+            @Value("${trustrail.gateway.auth-token:}") String authToken,
+            @Value("${trustrail.gateway.revocation-auth-token:}") String revocationAuthToken,
+            @Value("${trustrail.gateway.max-revocation-staleness-seconds:30}") long maxRevocationStalenessSeconds,
+            @Value("${server.ssl.client-auth:none}") String sslClientAuth,
+            @Value("${server.ssl.enabled:false}") boolean sslEnabled) {
+        this.productionMode = productionMode;
+        this.ledgerMode = ledgerMode;
+        this.allowEphemeralFileLedger = allowEphemeralFileLedger;
+        this.allowEphemeralSigningKey = allowEphemeralSigningKey;
+        this.requireCloudSync = requireCloudSync;
+        this.cloudBaseUrl = cloudBaseUrl;
+        this.cloudPublicKey = cloudPublicKey;
+        this.expectedIssuer = expectedIssuer;
+        this.expectedTenantId = expectedTenantId;
+        this.authToken = authToken;
+        this.revocationAuthToken = revocationAuthToken;
+        this.maxRevocationStalenessSeconds = maxRevocationStalenessSeconds;
+        this.sslClientAuth = sslClientAuth;
+        this.sslEnabled = sslEnabled;
+    }
+
+    @PostConstruct
+    public void validate() {
+        if (!productionMode) {
+            return;
+        }
+        List<String> violations = collectViolations();
+        if (!violations.isEmpty()) {
+            throw new IllegalStateException(
+                    "Production gateway configuration rejected (failing closed): " + String.join("; ", violations));
+        }
+    }
+
+    public List<String> collectViolations() {
+        List<String> v = new ArrayList<>();
+        if (!"postgres".equalsIgnoreCase(ledgerMode)) {
+            v.add("trustrail.gateway.ledger-mode must be 'postgres' in production");
+        }
+        if (allowEphemeralFileLedger) {
+            v.add("allow-ephemeral-file-ledger must be false in production");
+        }
+        if (allowEphemeralSigningKey) {
+            v.add("allow-ephemeral-signing-key must be false in production");
+        }
+        if (!requireCloudSync) {
+            v.add("require-cloud-sync must be true in production");
+        }
+        if (cloudBaseUrl == null || !cloudBaseUrl.trim().toLowerCase(java.util.Locale.ROOT).startsWith("https://")) {
+            v.add("cloud-base-url must use https:// in production");
+        }
+        if (!sslEnabled || !"need".equalsIgnoreCase(sslClientAuth)) {
+            v.add("mTLS is required in production (server.ssl.enabled=true and server.ssl.client-auth=need)");
+        }
+        if (isBlank(cloudPublicKey)) {
+            v.add("cloud-public-key-x509-base64 must be pinned in production");
+        }
+        if (isBlank(expectedIssuer) || isBlank(expectedTenantId)) {
+            v.add("expected-issuer and expected-tenant-id must be pinned in production");
+        }
+        if (isBlank(authToken) || isBlank(revocationAuthToken)) {
+            v.add("auth-token and revocation-auth-token must both be configured in production");
+        } else if (authToken.equals(revocationAuthToken)) {
+            v.add("revocation-auth-token must differ from execution auth-token (privilege separation)");
+        }
+        if (maxRevocationStalenessSeconds <= 0 || maxRevocationStalenessSeconds > 60) {
+            v.add("max-revocation-staleness-seconds must be between 1 and 60 in production");
+        }
+        return v;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+}

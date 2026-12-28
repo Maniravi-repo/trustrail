@@ -21,6 +21,10 @@ Compromised or malicious agent; malicious tenant user; compromised integration; 
 | Sensitive data leakage | No full bank account numbers; redacted logs; encryption and least privilege |
 | Policy/config tampering | Versioned policies, privileged change workflow, audit events |
 | Denial of service | Rate limits, request bounds, timeouts, monitoring, circuit breakers |
+| Gateway crash / lost confirmation | PostgreSQL transactional outbox (`gateway_confirm_outbox`), `FOR UPDATE SKIP LOCKED` lease workers, exponential backoff, `DEAD_LETTER` tracking |
+| Unauthorized / rolled-back revocation | Dedicated `X-Revocation-Auth` credential, pinned `tenantId`/`gatewayId`, monotonic epoch enforcement |
+| Concurrent multi-scope overspend | Deterministic hierarchical locking (`GLOBAL` → `ENTITY` → `TENANT`) in `gateway_scope_locks` |
+| Insecure production gateway boot | `GatewayProductionConfigValidator` enforcing HTTPS, mTLS (`client-auth=need`), `postgres` ledger, non-ephemeral keys, and mandatory cloud sync |
 
 ## Security requirements
 - Fail closed for financial authorization when a mandatory control is unavailable.

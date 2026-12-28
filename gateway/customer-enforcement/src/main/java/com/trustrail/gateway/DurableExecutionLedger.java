@@ -29,8 +29,8 @@ import org.springframework.stereotype.Component;
 
 /**
  * Single-writer durable one-time execution ledger with epoch floors, exclusive
- * OS file locking, fail-closed missing-file protection, and global daily
- * ceiling enforcement across all entries for a currency.
+ * OS file locking, fail-closed missing-file protection, and hierarchical
+ * GLOBAL / ENTITY / TENANT daily spending ceiling enforcement.
  */
 @Component
 @ConditionalOnProperty(name = "trustrail.gateway.ledger-mode", havingValue = "file", matchIfMissing = true)
@@ -38,6 +38,7 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
 
     private final Path ledgerPath;
     private final boolean allowNewFile;
+    private final ConfirmationOutbox outbox;
     private final ObjectMapper objectMapper;
     private final FileChannel lockChannel;
     private final FileLock fileLock;
@@ -48,9 +49,11 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
     @Autowired
     public DurableExecutionLedger(
             @Value("${trustrail.gateway.ledger-path:./data/gateway-ledger.json}") String ledgerPath,
-            @Value("${trustrail.gateway.allow-ephemeral-file-ledger:false}") boolean allowNewFile) {
+            @Value("${trustrail.gateway.allow-ephemeral-file-ledger:false}") boolean allowNewFile,
+            ConfirmationOutbox outbox) {
         this.ledgerPath = Path.of(ledgerPath);
         this.allowNewFile = allowNewFile;
+        this.outbox = outbox;
         this.objectMapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
@@ -76,22 +79,51 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
         load();
     }
 
+    DurableExecutionLedger(String ledgerPath, boolean allowNewFile) {
+        this(ledgerPath, allowNewFile, new InMemoryConfirmationOutbox());
+    }
+
+    @Override
     public synchronized boolean tryReserve(
-            GatewayModels.LedgerEntry candidate, BigDecimal dailyCeiling, Instant now) {
+            GatewayModels.LedgerEntry candidate,
+            GatewayModels.SpendingCeilingPolicy ceilings,
+            Instant now) {
         if (entries.containsKey(candidate.jti())) {
             return false;
         }
+        String entityId = candidate.entityId() == null || candidate.entityId().isBlank()
+                ? "default" : candidate.entityId();
         Instant windowStart = now.minus(24, ChronoUnit.HOURS);
-        // Global daily ceiling across ALL entries for this currency (never partitioned by token tenant_id).
-        // Reservations are held regardless of self-reported FAILED status until independently reconciled.
-        BigDecimal reservedLast24h = entries.values().stream()
+
+        BigDecimal globalSpent = entries.values().stream()
                 .filter(e -> e.currency().equals(candidate.currency()))
                 .filter(e -> e.consumedAt().isAfter(windowStart))
                 .map(GatewayModels.LedgerEntry::amount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        if (reservedLast24h.add(candidate.amount()).compareTo(dailyCeiling) > 0) {
-            throw new IllegalStateException("Local customer daily spending ceiling exceeded");
+        if (globalSpent.add(candidate.amount()).compareTo(ceilings.globalDailyCeiling()) > 0) {
+            throw new IllegalStateException("Local GLOBAL daily spending ceiling exceeded");
         }
+
+        BigDecimal entitySpent = entries.values().stream()
+                .filter(e -> entityId.equals(e.entityId() == null ? "default" : e.entityId()))
+                .filter(e -> e.currency().equals(candidate.currency()))
+                .filter(e -> e.consumedAt().isAfter(windowStart))
+                .map(GatewayModels.LedgerEntry::amount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (entitySpent.add(candidate.amount()).compareTo(ceilings.entityDailyCeiling()) > 0) {
+            throw new IllegalStateException("Local ENTITY daily spending ceiling exceeded for " + entityId);
+        }
+
+        BigDecimal tenantSpent = entries.values().stream()
+                .filter(e -> candidate.tenantId().equals(e.tenantId()))
+                .filter(e -> e.currency().equals(candidate.currency()))
+                .filter(e -> e.consumedAt().isAfter(windowStart))
+                .map(GatewayModels.LedgerEntry::amount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (tenantSpent.add(candidate.amount()).compareTo(ceilings.tenantDailyCeiling()) > 0) {
+            throw new IllegalStateException("Local TENANT daily spending ceiling exceeded for " + candidate.tenantId());
+        }
+
         Map<String, GatewayModels.LedgerEntry> nextEntries = new HashMap<>(entries);
         nextEntries.put(candidate.jti(), candidate);
         persistSnapshot(nextEntries, tenantEpochFloors, mandateEpochFloors);
@@ -99,6 +131,7 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
         return true;
     }
 
+    @Override
     public synchronized GatewayModels.LedgerEntry updateOutcome(
             String jti, String status, String executionReference) {
         GatewayModels.LedgerEntry existing = entries.get(jti);
@@ -106,9 +139,10 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
             throw new IllegalStateException("Ledger entry missing for jti=" + jti);
         }
         GatewayModels.LedgerEntry updated = new GatewayModels.LedgerEntry(
-                existing.jti(), existing.tenantId(), existing.mandateId(), existing.transactionHash(),
-                existing.amount(), existing.currency(), executionReference, status,
-                existing.localCoSignature(), existing.localKeyId(), existing.consumedAt(), Instant.now());
+                existing.jti(), existing.tenantId(), existing.entityId(), existing.mandateId(),
+                existing.transactionHash(), existing.amount(), existing.currency(),
+                executionReference, status, existing.localCoSignature(), existing.localKeyId(),
+                existing.consumedAt(), Instant.now());
         Map<String, GatewayModels.LedgerEntry> nextEntries = new HashMap<>(entries);
         nextEntries.put(jti, updated);
         persistSnapshot(nextEntries, tenantEpochFloors, mandateEpochFloors);
@@ -116,6 +150,17 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
         return updated;
     }
 
+    @Override
+    public synchronized GatewayModels.LedgerEntry updateOutcomeAndEnqueueConfirm(
+            String jti, String decisionId, String status, String executionReference, boolean enqueueConfirm) {
+        GatewayModels.LedgerEntry updated = updateOutcome(jti, status, executionReference);
+        if (enqueueConfirm && outbox != null) {
+            outbox.enqueue(jti, decisionId, executionReference, status);
+        }
+        return updated;
+    }
+
+    @Override
     public synchronized void advanceEpochs(String tenantId, long tenantEpoch, String mandateId, long mandateEpoch) {
         Map<String, Long> nextTenant = new HashMap<>(tenantEpochFloors);
         Map<String, Long> nextMandate = new HashMap<>(mandateEpochFloors);
@@ -130,26 +175,32 @@ public class DurableExecutionLedger implements ExecutionLedger, Closeable {
         mandateEpochFloors.putAll(nextMandate);
     }
 
+    @Override
     public long tenantEpochFloor(String tenantId) {
         return tenantEpochFloors.getOrDefault(tenantId, 1L);
     }
 
+    @Override
     public long mandateEpochFloor(String mandateId) {
         return mandateEpochFloors.getOrDefault(mandateId, 1L);
     }
 
+    @Override
     public Map<String, Long> allTenantEpochs() {
         return Map.copyOf(tenantEpochFloors);
     }
 
+    @Override
     public Map<String, Long> allMandateEpochs() {
         return Map.copyOf(mandateEpochFloors);
     }
 
+    @Override
     public Optional<GatewayModels.LedgerEntry> find(String jti) {
         return Optional.ofNullable(entries.get(jti));
     }
 
+    @Override
     public Collection<GatewayModels.LedgerEntry> allEntries() {
         return entries.values();
     }

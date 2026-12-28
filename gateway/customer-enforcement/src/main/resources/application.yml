@@ -10,6 +10,7 @@ spring:
 
 trustrail:
   gateway:
+    production-mode: ${GATEWAY_PRODUCTION_MODE:false}
     id: ${GATEWAY_ID:trustrail-local-integration}
     expected-issuer: ${GATEWAY_EXPECTED_ISSUER:}
     expected-tenant-id: ${GATEWAY_EXPECTED_TENANT_ID:}
@@ -23,11 +24,15 @@ trustrail:
     allow-ephemeral-signing-key: ${GATEWAY_ALLOW_EPHEMERAL_SIGNING_KEY:false}
     max-single-payment: ${GATEWAY_MAX_SINGLE_PAYMENT:5000.00}
     daily-ceiling: ${GATEWAY_DAILY_CEILING:25000.00}
+    entity-daily-ceiling: ${GATEWAY_ENTITY_DAILY_CEILING:25000.00}
+    tenant-daily-ceiling: ${GATEWAY_TENANT_DAILY_CEILING:25000.00}
     ceiling-currency: ${GATEWAY_CEILING_CURRENCY:USD}
     auth-token: ${GATEWAY_AUTH_TOKEN:}
+    revocation-auth-token: ${GATEWAY_REVOCATION_AUTH_TOKEN:}
     max-token-ttl-seconds: ${GATEWAY_MAX_TOKEN_TTL_SECONDS:300}
     max-revocation-staleness-seconds: ${GATEWAY_MAX_REVOCATION_STALENESS_SECONDS:30}
     require-cloud-sync: ${GATEWAY_REQUIRE_CLOUD_SYNC:true}
+    ledger-mode: ${GATEWAY_LEDGER_MODE:file}
     ledger-path: ${GATEWAY_LEDGER_PATH:./data/gateway-ledger.json}
     allow-ephemeral-file-ledger: ${GATEWAY_ALLOW_EPHEMERAL_FILE_LEDGER:false}
 

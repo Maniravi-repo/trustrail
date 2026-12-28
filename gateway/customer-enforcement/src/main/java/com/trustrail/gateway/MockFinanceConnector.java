@@ -10,13 +10,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
- * Sandbox mock finance connector. Never moves real money or touches a bank.
- * Independently verifies the customer-owned Ed25519 co-signature before
- * executing so neither a compromised cloud key nor a caller bypassing the
- * enforcer can trigger execution without local customer root approval (F-09).
+ * Sandbox/test implementation of {@link FinanceConnector}. Never moves real money.
+ * Independently verifies the customer-owned Ed25519 co-signature before executing.
  */
 @Component
-public class MockFinanceConnector {
+public class MockFinanceConnector implements FinanceConnector {
 
     public enum Mode {
         SUCCEEDED, FAILED, TIMEOUT, THROW_AFTER_ACCEPT
@@ -44,6 +42,7 @@ public class MockFinanceConnector {
         return invocationCount.get();
     }
 
+    @Override
     public GatewayModels.ExecutionOutcome execute(
             String jti,
             String idempotencyReference,
@@ -95,6 +94,7 @@ public class MockFinanceConnector {
         };
     }
 
+    @Override
     public String queryStatus(String executionReference) {
         return authoritativeLedger.getOrDefault(executionReference, "UNKNOWN");
     }

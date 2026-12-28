@@ -12,43 +12,51 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Multi-node HA PostgreSQL implementation of ExecutionLedger.
- * Uses a single-writer row lock on gateway_ceiling_locks(tenant_id, currency)
- * so concurrent gateway replicas cannot overspend the local daily ceiling or
- * replay a jti receipt.
+ * Multi-node HA PostgreSQL implementation of {@link ExecutionLedger}.
+ * Atomically locks hierarchical daily spending scopes in deterministic order
+ * (GLOBAL -> ENTITY -> TENANT) and enqueues cloud confirmations inside the
+ * same PostgreSQL transaction as execution outcome updates.
  */
 @Component
 @ConditionalOnProperty(name = "trustrail.gateway.ledger-mode", havingValue = "postgres")
 public class JdbcExecutionLedger implements ExecutionLedger {
 
     private final JdbcTemplate jdbcTemplate;
+    private final ConfirmationOutbox outbox;
 
-    public JdbcExecutionLedger(JdbcTemplate jdbcTemplate) {
+    @Autowired
+    public JdbcExecutionLedger(JdbcTemplate jdbcTemplate, ConfirmationOutbox outbox) {
         this.jdbcTemplate = jdbcTemplate;
+        this.outbox = outbox;
     }
 
-    private static final String GLOBAL_CEILING_SCOPE = "*";
+    /** Backwards-compatible constructor for tests focused strictly on ledger operations. */
+    JdbcExecutionLedger(JdbcTemplate jdbcTemplate) {
+        this(jdbcTemplate, new JdbcConfirmationOutbox(jdbcTemplate));
+    }
 
     @Override
     @Transactional
-    public boolean tryReserve(GatewayModels.LedgerEntry candidate, BigDecimal dailyCeiling, Instant now) {
-        jdbcTemplate.update("""
-                INSERT INTO gateway_ceiling_locks (tenant_id, currency)
-                VALUES (?, ?)
-                ON CONFLICT (tenant_id, currency) DO NOTHING
-                """, GLOBAL_CEILING_SCOPE, candidate.currency());
-        jdbcTemplate.query("""
-                SELECT tenant_id FROM gateway_ceiling_locks
-                WHERE tenant_id = ? AND currency = ?
-                FOR UPDATE
-                """, rs -> null, GLOBAL_CEILING_SCOPE, candidate.currency());
+    public boolean tryReserve(
+            GatewayModels.LedgerEntry candidate,
+            GatewayModels.SpendingCeilingPolicy ceilings,
+            Instant now) {
+        String entityId = candidate.entityId() == null || candidate.entityId().isBlank()
+                ? "default" : candidate.entityId();
 
+        // 1. Lock all three hierarchical scopes in deterministic order (GLOBAL -> ENTITY -> TENANT).
+        lockScope("GLOBAL", "*", candidate.currency());
+        lockScope("ENTITY", entityId, candidate.currency());
+        lockScope("TENANT", candidate.tenantId(), candidate.currency());
+
+        // 2. Enforce atomic one-time jti uniqueness.
         Boolean exists = jdbcTemplate.queryForObject(
                 "SELECT EXISTS (SELECT 1 FROM gateway_ledger_entries WHERE jti = ?)",
                 Boolean.class, candidate.jti());
@@ -56,33 +64,63 @@ public class JdbcExecutionLedger implements ExecutionLedger {
             return false;
         }
 
-        Instant windowStart = now.minus(24, ChronoUnit.HOURS);
-        // Global daily ceiling across ALL entries for this currency (never partitioned by token tenant_id).
-        // Reservations are held regardless of self-reported FAILED status until independently reconciled.
-        BigDecimal reservedLast24h = jdbcTemplate.queryForObject("""
-                SELECT COALESCE(SUM(amount), 0)
-                FROM gateway_ledger_entries
-                WHERE currency = ?
-                  AND consumed_at > ?
-                """, BigDecimal.class, candidate.currency(), Timestamp.from(windowStart));
-        BigDecimal current = reservedLast24h == null ? BigDecimal.ZERO : reservedLast24h;
-        if (current.add(candidate.amount()).compareTo(dailyCeiling) > 0) {
-            throw new IllegalStateException("Local customer daily spending ceiling exceeded");
+        // 3. Enforce GLOBAL, ENTITY, and TENANT daily ceilings (holding FAILED until reconciled).
+        Timestamp windowStart = Timestamp.from(now.minus(24, ChronoUnit.HOURS));
+        BigDecimal globalSpent = sumWindow("""
+                SELECT COALESCE(SUM(amount), 0) FROM gateway_ledger_entries
+                WHERE currency = ? AND consumed_at > ?
+                """, candidate.currency(), windowStart);
+        if (globalSpent.add(candidate.amount()).compareTo(ceilings.globalDailyCeiling()) > 0) {
+            throw new IllegalStateException("Local GLOBAL daily spending ceiling exceeded");
+        }
+
+        BigDecimal entitySpent = sumWindow("""
+                SELECT COALESCE(SUM(amount), 0) FROM gateway_ledger_entries
+                WHERE entity_id = ? AND currency = ? AND consumed_at > ?
+                """, entityId, candidate.currency(), windowStart);
+        if (entitySpent.add(candidate.amount()).compareTo(ceilings.entityDailyCeiling()) > 0) {
+            throw new IllegalStateException("Local ENTITY daily spending ceiling exceeded for " + entityId);
+        }
+
+        BigDecimal tenantSpent = sumWindow("""
+                SELECT COALESCE(SUM(amount), 0) FROM gateway_ledger_entries
+                WHERE tenant_id = ? AND currency = ? AND consumed_at > ?
+                """, candidate.tenantId(), candidate.currency(), windowStart);
+        if (tenantSpent.add(candidate.amount()).compareTo(ceilings.tenantDailyCeiling()) > 0) {
+            throw new IllegalStateException("Local TENANT daily spending ceiling exceeded for " + candidate.tenantId());
         }
 
         int inserted = jdbcTemplate.update("""
                 INSERT INTO gateway_ledger_entries (
-                    jti, tenant_id, mandate_id, transaction_hash, amount, currency,
+                    jti, tenant_id, entity_id, mandate_id, transaction_hash, amount, currency,
                     execution_reference, status, local_co_signature, local_key_id,
                     consumed_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (jti) DO NOTHING
                 """,
-                candidate.jti(), candidate.tenantId(), candidate.mandateId(), candidate.transactionHash(),
+                candidate.jti(), candidate.tenantId(), entityId, candidate.mandateId(), candidate.transactionHash(),
                 candidate.amount(), candidate.currency(), candidate.executionReference(), candidate.status(),
                 candidate.localCoSignature(), candidate.localKeyId(),
                 Timestamp.from(candidate.consumedAt()), Timestamp.from(candidate.updatedAt()));
         return inserted == 1;
+    }
+
+    private void lockScope(String scopeType, String scopeId, String currency) {
+        jdbcTemplate.update("""
+                INSERT INTO gateway_scope_locks (scope_type, scope_id, currency)
+                VALUES (?, ?, ?)
+                ON CONFLICT (scope_type, scope_id, currency) DO NOTHING
+                """, scopeType, scopeId, currency);
+        jdbcTemplate.query("""
+                SELECT scope_id FROM gateway_scope_locks
+                WHERE scope_type = ? AND scope_id = ? AND currency = ?
+                FOR UPDATE
+                """, rs -> null, scopeType, scopeId, currency);
+    }
+
+    private BigDecimal sumWindow(String sql, Object... args) {
+        BigDecimal total = jdbcTemplate.queryForObject(sql, BigDecimal.class, args);
+        return total == null ? BigDecimal.ZERO : total;
     }
 
     @Override
@@ -97,6 +135,17 @@ public class JdbcExecutionLedger implements ExecutionLedger {
             throw new IllegalStateException("Ledger entry missing for jti=" + jti);
         }
         return find(jti).orElseThrow(() -> new IllegalStateException("Ledger entry disappeared for jti=" + jti));
+    }
+
+    @Override
+    @Transactional
+    public GatewayModels.LedgerEntry updateOutcomeAndEnqueueConfirm(
+            String jti, String decisionId, String status, String executionReference, boolean enqueueConfirm) {
+        GatewayModels.LedgerEntry updated = updateOutcome(jti, status, executionReference);
+        if (enqueueConfirm) {
+            outbox.enqueue(jti, decisionId, executionReference, status);
+        }
+        return updated;
     }
 
     @Override
@@ -163,7 +212,7 @@ public class JdbcExecutionLedger implements ExecutionLedger {
     @Override
     public Optional<GatewayModels.LedgerEntry> find(String jti) {
         List<GatewayModels.LedgerEntry> rows = jdbcTemplate.query("""
-                SELECT jti, tenant_id, mandate_id, transaction_hash, amount, currency,
+                SELECT jti, tenant_id, entity_id, mandate_id, transaction_hash, amount, currency,
                        execution_reference, status, local_co_signature, local_key_id,
                        consumed_at, updated_at
                 FROM gateway_ledger_entries
@@ -175,7 +224,7 @@ public class JdbcExecutionLedger implements ExecutionLedger {
     @Override
     public Collection<GatewayModels.LedgerEntry> allEntries() {
         return jdbcTemplate.query("""
-                SELECT jti, tenant_id, mandate_id, transaction_hash, amount, currency,
+                SELECT jti, tenant_id, entity_id, mandate_id, transaction_hash, amount, currency,
                        execution_reference, status, local_co_signature, local_key_id,
                        consumed_at, updated_at
                 FROM gateway_ledger_entries
@@ -187,6 +236,7 @@ public class JdbcExecutionLedger implements ExecutionLedger {
         return new GatewayModels.LedgerEntry(
                 rs.getString("jti"),
                 rs.getString("tenant_id"),
+                rs.getString("entity_id"),
                 rs.getString("mandate_id"),
                 rs.getString("transaction_hash"),
                 rs.getBigDecimal("amount"),

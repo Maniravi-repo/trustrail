@@ -82,7 +82,7 @@ public class GatewayRevocationPushService {
             HttpRequest request = HttpRequest.newBuilder(uri)
                     .timeout(TIMEOUT)
                     .header("Content-Type", "application/json")
-                    .header("X-Gateway-Auth", gatewayAuthToken)
+                    .header("X-Revocation-Auth", gatewayAuthToken)
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
             HttpResponse<Void> response = httpClient.send(request, HttpResponse.BodyHandlers.discarding());

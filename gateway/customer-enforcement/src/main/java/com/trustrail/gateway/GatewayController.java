@@ -21,26 +21,38 @@ public class GatewayController {
     private final DualRootEnforcer enforcer;
     private final ExecutionLedger ledger;
     private final String authToken;
+    private final String revocationAuthToken;
 
     public GatewayController(
             DualRootEnforcer enforcer,
             ExecutionLedger ledger,
-            @Value("${trustrail.gateway.auth-token:}") String authToken) {
+            @Value("${trustrail.gateway.auth-token:}") String authToken,
+            @Value("${trustrail.gateway.revocation-auth-token:}") String revocationAuthToken) {
         this.enforcer = enforcer;
         this.ledger = ledger;
         this.authToken = authToken;
+        this.revocationAuthToken = revocationAuthToken;
+    }
+
+    private void requireToken(String expected, String supplied, String label) {
+        if (expected == null || expected.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    label + " is not configured (failing closed)");
+        }
+        if (supplied == null || !MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                supplied.getBytes(StandardCharsets.UTF_8))) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid " + label);
+        }
     }
 
     private void requireGatewayAuth(String suppliedToken) {
-        if (authToken == null || authToken.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
-                    "Gateway auth token is not configured (failing closed)");
-        }
-        if (suppliedToken == null || !MessageDigest.isEqual(
-                authToken.getBytes(StandardCharsets.UTF_8),
-                suppliedToken.getBytes(StandardCharsets.UTF_8))) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid gateway caller credential");
-        }
+        requireToken(authToken, suppliedToken, "gateway caller credential");
+    }
+
+    private void requireRevocationAuth(String suppliedToken) {
+        // Privilege separation: revocation updates MUST use a dedicated revocation credential.
+        requireToken(revocationAuthToken, suppliedToken, "revocation credential");
     }
 
     @PostMapping("/execute")
@@ -53,11 +65,19 @@ public class GatewayController {
 
     @PostMapping("/revocations")
     public GatewayModels.GatewayStatusResponse applyRevocation(
-            @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken,
+            @RequestHeader(value = "X-Revocation-Auth", required = false) String revocationToken,
             @RequestBody GatewayModels.RevocationUpdateRequest request) {
-        requireGatewayAuth(callerToken);
+        requireRevocationAuth(revocationToken);
         enforcer.applyRevocation(request);
         return enforcer.status();
+    }
+
+    @PostMapping("/outbox/flush")
+    public java.util.Map<String, Object> flushOutbox(
+            @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken) {
+        requireGatewayAuth(callerToken);
+        int sent = enforcer.flushPendingConfirmations();
+        return java.util.Map.of("sent", sent, "pendingRemaining", enforcer.pendingConfirmCount());
     }
 
     @GetMapping("/executions/{jti}")
