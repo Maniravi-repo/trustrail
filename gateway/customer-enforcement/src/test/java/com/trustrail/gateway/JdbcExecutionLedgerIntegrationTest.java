@@ -120,7 +120,7 @@ class JdbcExecutionLedgerIntegrationTest {
         assertEquals(1, outbox1.find(jti).orElseThrow().attempts());
         assertEquals("PENDING", outbox1.find(jti).orElseThrow().status());
 
-        // Simulate FULL GATEWAY RESTART: brand-new outbox + worker instances against PostgreSQL.
+        // Simulate FULL GATEWAY RESTART: brand-new outbox + worker + scheduler instances against PostgreSQL.
         JdbcConfirmationOutbox outboxAfterRestart = new JdbcConfirmationOutbox(jdbc);
         Set<String> seenKeys = ConcurrentHashMap.newKeySet();
         CloudControlPlaneClient recoveredCloud = new CloudControlPlaneClient() {
@@ -132,6 +132,11 @@ class JdbcExecutionLedgerIntegrationTest {
         };
         OutboxWorker workerAfterRestart = new OutboxWorker(outboxAfterRestart, recoveredCloud);
         OutboxScheduler schedulerAfterRestart = new OutboxScheduler(workerAfterRestart, outboxAfterRestart, 10);
+        // Backoff is still active immediately after failure, so scheduler waits until next_attempt_at.
+        schedulerAfterRestart.tick();
+        assertEquals("PENDING", outboxAfterRestart.find(jti).orElseThrow().status());
+        // Once backoff window elapses, OutboxScheduler.tick() recovers and delivers the confirmation.
+        jdbc.update("UPDATE gateway_confirm_outbox SET next_attempt_at = now() - interval '1 second' WHERE jti = ?", jti);
         schedulerAfterRestart.tick();
         assertEquals("SENT", outboxAfterRestart.find(jti).orElseThrow().status());
         assertEquals(Set.of("gw-cnf-" + jti + "-SUCCEEDED"), seenKeys);
