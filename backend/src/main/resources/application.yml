@@ -38,9 +38,15 @@ trustrail:
     webhook-secret: ${TRUSTRAIL_ALERT_WEBHOOK_SECRET:}
   gateway:
     push-auth-token: ${TRUSTRAIL_GATEWAY_PUSH_AUTH_TOKEN:}
+    egress:
+      allow-private-endpoints: ${TRUSTRAIL_GATEWAY_EGRESS_ALLOW_PRIVATE_ENDPOINTS:false}
+      allowed-hosts: ${TRUSTRAIL_GATEWAY_EGRESS_ALLOWED_HOSTS:}
     push-mtls:
       enabled: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_ENABLED:false}
       required: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_REQUIRED:false}
+      require-peer-identity-binding: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_REQUIRE_PEER_IDENTITY_BINDING:false}
+      crl-path: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_CRL_PATH:}
+      revoked-fingerprints: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_REVOKED_FINGERPRINTS:}
       key-store-path: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_KEY_STORE_PATH:}
       key-store-password: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_KEY_STORE_PASSWORD:}
       trust-store-path: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_TRUST_STORE_PATH:}

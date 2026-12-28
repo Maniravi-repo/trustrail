@@ -31,8 +31,28 @@ public class BackendProductionConfigValidator {
     private final String trustStorePassword;
     private final String signingKeyId;
     private final boolean requireHardwareBackedSigner;
+    private final boolean allowPrivateEndpoints;
+    private final boolean requirePeerIdentityBinding;
     private final RevocationMtlsSslContextFactory mtlsFactory;
     private final DecisionSigner decisionSigner;
+
+    public BackendProductionConfigValidator(
+            boolean productionMode,
+            String pushAuthToken,
+            boolean pushMtlsEnabled,
+            boolean pushMtlsRequired,
+            String keyStorePath,
+            String keyStorePassword,
+            String trustStorePath,
+            String trustStorePassword,
+            String signingKeyId,
+            boolean requireHardwareBackedSigner,
+            @Nullable RevocationMtlsSslContextFactory mtlsFactory,
+            @Nullable DecisionSigner decisionSigner) {
+        this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
+                keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
+                signingKeyId, requireHardwareBackedSigner, false, true, mtlsFactory, decisionSigner);
+    }
 
     @Autowired
     public BackendProductionConfigValidator(
@@ -46,6 +66,8 @@ public class BackendProductionConfigValidator {
             @Value("${trustrail.gateway.push-mtls.trust-store-password:}") String trustStorePassword,
             @Value("${trustrail.authorization.signing-key-id:}") String signingKeyId,
             @Value("${trustrail.authorization.require-hardware-backed-signer:false}") boolean requireHardwareBackedSigner,
+            @Value("${trustrail.gateway.egress.allow-private-endpoints:false}") boolean allowPrivateEndpoints,
+            @Value("${trustrail.gateway.push-mtls.require-peer-identity-binding:false}") boolean requirePeerIdentityBinding,
             @Nullable RevocationMtlsSslContextFactory mtlsFactory,
             @Nullable DecisionSigner decisionSigner) {
         this.productionMode = productionMode;
@@ -58,6 +80,8 @@ public class BackendProductionConfigValidator {
         this.trustStorePassword = trustStorePassword;
         this.signingKeyId = signingKeyId;
         this.requireHardwareBackedSigner = requireHardwareBackedSigner;
+        this.allowPrivateEndpoints = allowPrivateEndpoints;
+        this.requirePeerIdentityBinding = requirePeerIdentityBinding;
         this.mtlsFactory = mtlsFactory;
         this.decisionSigner = decisionSigner;
     }
@@ -84,6 +108,12 @@ public class BackendProductionConfigValidator {
         }
         if (!pushMtlsRequired) {
             v.add("trustrail.gateway.push-mtls.required must be true in production");
+        }
+        if (allowPrivateEndpoints) {
+            v.add("trustrail.gateway.egress.allow-private-endpoints must be false in production");
+        }
+        if (!requirePeerIdentityBinding) {
+            v.add("trustrail.gateway.push-mtls.require-peer-identity-binding must be true in production");
         }
         if (pushMtlsEnabled) {
             boolean hasStores = true;

@@ -14,16 +14,20 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedTrustManager;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
  * Reloadable outbound mTLS {@link SSLContext} factory for backend revocation
  * pushes to customer enforcement gateways. Validates PKCS#12 readability,
- * private-key presence, and X.509 certificate validity, hot-reloads on file
- * rotation, and fails closed on missing, expired, corrupt, or unreadable stores.
+ * private-key presence, X.509 certificate validity, local CRL / denylist
+ * revocation status, and handshake-time SAN/CN-to-gatewayId identity binding.
+ * Hot-reloads on file rotation and fails closed on any error.
  */
 @Component
 public class RevocationMtlsSslContextFactory {
@@ -33,19 +37,36 @@ public class RevocationMtlsSslContextFactory {
     private final char[] keyStorePassword;
     private final Path trustStorePath;
     private final char[] trustStorePassword;
-    private final AtomicReference<CachedContext> cached = new AtomicReference<>();
+    private final boolean requirePeerIdentityBinding;
+    private final CertificateTrustVerifier trustVerifier;
+    private final AtomicReference<CachedMaterials> cached = new AtomicReference<>();
 
+    public RevocationMtlsSslContextFactory(
+            boolean enabled,
+            String keyStorePath,
+            String keyStorePassword,
+            String trustStorePath,
+            String trustStorePassword) {
+        this(enabled, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword, "", "", false);
+    }
+
+    @Autowired
     public RevocationMtlsSslContextFactory(
             @Value("${trustrail.gateway.push-mtls.enabled:false}") boolean enabled,
             @Value("${trustrail.gateway.push-mtls.key-store-path:}") String keyStorePath,
             @Value("${trustrail.gateway.push-mtls.key-store-password:}") String keyStorePassword,
             @Value("${trustrail.gateway.push-mtls.trust-store-path:}") String trustStorePath,
-            @Value("${trustrail.gateway.push-mtls.trust-store-password:}") String trustStorePassword) {
+            @Value("${trustrail.gateway.push-mtls.trust-store-password:}") String trustStorePassword,
+            @Value("${trustrail.gateway.push-mtls.crl-path:}") String crlPath,
+            @Value("${trustrail.gateway.push-mtls.revoked-fingerprints:}") String revokedFingerprints,
+            @Value("${trustrail.gateway.push-mtls.require-peer-identity-binding:false}") boolean requirePeerIdentityBinding) {
         this.enabled = enabled;
         this.keyStorePath = blankToNull(keyStorePath);
         this.keyStorePassword = (keyStorePassword == null ? "" : keyStorePassword).toCharArray();
         this.trustStorePath = blankToNull(trustStorePath);
         this.trustStorePassword = (trustStorePassword == null ? "" : trustStorePassword).toCharArray();
+        this.requirePeerIdentityBinding = requirePeerIdentityBinding;
+        this.trustVerifier = new CertificateTrustVerifier(crlPath, revokedFingerprints);
         if (enabled) {
             if (this.keyStorePath == null || this.trustStorePath == null) {
                 throw new IllegalStateException(
@@ -59,15 +80,48 @@ public class RevocationMtlsSslContextFactory {
         return enabled;
     }
 
+    public boolean isRequirePeerIdentityBinding() {
+        return requirePeerIdentityBinding;
+    }
+
     public SSLContext currentContext() {
         if (!enabled) {
             return null;
         }
-        CachedContext current = cached.get();
-        if (current == null || filesChanged(current)) {
-            return reload();
+        return currentMaterials().sslContext();
+    }
+
+    /**
+     * Returns a {@link TLSv1.3} {@link SSLContext} that enforces PKIX trust,
+     * CRL / denylist revocation checks, and (when enabled) strict peer SAN/CN
+     * identity binding to {@code expectedGatewayId} during the TLS handshake.
+     */
+    public SSLContext contextForGateway(String expectedGatewayId) {
+        if (!enabled) {
+            return null;
         }
-        return current.sslContext();
+        CachedMaterials materials = currentMaterials();
+        if (!requirePeerIdentityBinding) {
+            return materials.sslContext();
+        }
+        try {
+            TrustManager wrapped = trustVerifier.wrap(
+                    materials.trustManager(), expectedGatewayId, true);
+            SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+            ctx.init(materials.keyManagerFactory().getKeyManagers(), new TrustManager[] { wrapped }, new SecureRandom());
+            return ctx;
+        } catch (Exception exception) {
+            throw new IllegalStateException("Failed to build pinned mTLS SSLContext for gateway " + expectedGatewayId, exception);
+        }
+    }
+
+    private CachedMaterials currentMaterials() {
+        CachedMaterials current = cached.get();
+        if (current == null || filesChanged(current)) {
+            reload();
+            current = cached.get();
+        }
+        return current;
     }
 
     public synchronized SSLContext reload() {
@@ -81,6 +135,7 @@ public class RevocationMtlsSslContextFactory {
             if (!Files.isRegularFile(trustStorePath) || !Files.isReadable(trustStorePath)) {
                 throw new IllegalStateException("Revocation CA truststore is missing or unreadable: " + trustStorePath);
             }
+            trustVerifier.reloadCrls();
             long ksMtime = Files.getLastModifiedTime(keyStorePath).toMillis();
             long ksSize = Files.size(keyStorePath);
             long tsMtime = Files.getLastModifiedTime(trustStorePath).toMillis();
@@ -95,10 +150,12 @@ public class RevocationMtlsSslContextFactory {
             kmf.init(keyStore, keyStorePassword);
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             tmf.init(trustStore);
+            X509ExtendedTrustManager baseTm = extractExtendedTrustManager(tmf);
+            TrustManager revCheckedTm = trustVerifier.wrap(baseTm, null, false);
 
             SSLContext ctx = SSLContext.getInstance("TLSv1.3");
-            ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
-            cached.set(new CachedContext(ctx, ksMtime, ksSize, tsMtime, tsSize));
+            ctx.init(kmf.getKeyManagers(), new TrustManager[] { revCheckedTm }, new SecureRandom());
+            cached.set(new CachedMaterials(ctx, kmf, baseTm, ksMtime, ksSize, tsMtime, tsSize));
             return ctx;
         } catch (IllegalStateException exception) {
             throw exception;
@@ -107,7 +164,7 @@ public class RevocationMtlsSslContextFactory {
         }
     }
 
-    private boolean filesChanged(CachedContext current) {
+    private boolean filesChanged(CachedMaterials current) {
         try {
             return Files.getLastModifiedTime(keyStorePath).toMillis() != current.keyStoreMtime()
                     || Files.size(keyStorePath) != current.keyStoreSize()
@@ -116,6 +173,15 @@ public class RevocationMtlsSslContextFactory {
         } catch (Exception exception) {
             return true;
         }
+    }
+
+    private static X509ExtendedTrustManager extractExtendedTrustManager(TrustManagerFactory tmf) {
+        for (TrustManager tm : tmf.getTrustManagers()) {
+            if (tm instanceof X509ExtendedTrustManager ext) {
+                return ext;
+            }
+        }
+        throw new IllegalStateException("No X509ExtendedTrustManager available in TrustManagerFactory");
     }
 
     private static KeyStore loadPkcs12(Path path, char[] password) throws Exception {
@@ -129,7 +195,7 @@ public class RevocationMtlsSslContextFactory {
         return ks;
     }
 
-    private static void validateCertificates(KeyStore store, String label, boolean requirePrivateKeyEntry) throws Exception {
+    private void validateCertificates(KeyStore store, String label, boolean requirePrivateKeyEntry) throws Exception {
         int checked = 0;
         int keyEntries = 0;
         Date now = Date.from(Instant.now());
@@ -141,9 +207,10 @@ public class RevocationMtlsSslContextFactory {
             if (cert instanceof X509Certificate x509) {
                 try {
                     x509.checkValidity(now);
+                    trustVerifier.checkNotRevoked(x509);
                 } catch (Exception exception) {
                     throw new IllegalStateException(
-                            "Expired or not-yet-valid X.509 certificate in " + label + " (alias=" + alias + ")",
+                            "Invalid, expired, or revoked X.509 certificate in " + label + " (alias=" + alias + ")",
                             exception);
                 }
                 checked++;
@@ -154,9 +221,10 @@ public class RevocationMtlsSslContextFactory {
                     if (chainCert instanceof X509Certificate x509Chain) {
                         try {
                             x509Chain.checkValidity(now);
+                            trustVerifier.checkNotRevoked(x509Chain);
                         } catch (Exception exception) {
                             throw new IllegalStateException(
-                                    "Expired or not-yet-valid X.509 chain certificate in " + label + " (alias=" + alias + ")",
+                                    "Invalid, expired, or revoked X.509 chain certificate in " + label + " (alias=" + alias + ")",
                                     exception);
                         }
                     }
@@ -175,8 +243,10 @@ public class RevocationMtlsSslContextFactory {
         return (value == null || value.isBlank()) ? null : Path.of(value.trim());
     }
 
-    private record CachedContext(
+    private record CachedMaterials(
             SSLContext sslContext,
+            KeyManagerFactory keyManagerFactory,
+            X509ExtendedTrustManager trustManager,
             long keyStoreMtime,
             long keyStoreSize,
             long trustStoreMtime,

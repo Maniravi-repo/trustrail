@@ -46,6 +46,9 @@ trustrail:
       batch-size: ${GATEWAY_OUTBOX_BATCH_SIZE:25}
     mtls:
       enabled: ${GATEWAY_MTLS_ENABLED:${GATEWAY_OUTBOX_MTLS_ENABLED:false}}
+      crl-path: ${GATEWAY_MTLS_CRL_PATH:}
+      revoked-fingerprints: ${GATEWAY_MTLS_REVOKED_FINGERPRINTS:}
+      expected-cloud-peer-identity: ${GATEWAY_MTLS_EXPECTED_CLOUD_PEER_IDENTITY:}
       key-store-path: ${GATEWAY_MTLS_KEY_STORE_PATH:}
       key-store-password: ${GATEWAY_MTLS_KEY_STORE_PASSWORD:}
       trust-store-path: ${GATEWAY_MTLS_TRUST_STORE_PATH:}

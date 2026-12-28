@@ -6,12 +6,14 @@ import java.util.Map;
 import java.util.UUID;
 
 import com.trustrail.api.audit.AuditChainWriter;
+import com.trustrail.api.security.EndpointSecurityValidator;
 import com.trustrail.api.security.TenantActor;
 import com.trustrail.api.security.TenantActorResolver;
 import com.trustrail.api.security.TenantContext;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -34,16 +36,29 @@ public class GatewayRegistryController {
     private final JdbcTemplate jdbcTemplate;
     private final AuditChainWriter auditChainWriter;
     private final TenantContext tenantContext;
+    private final EndpointSecurityValidator endpointValidator;
 
     public GatewayRegistryController(
             TenantActorResolver actorResolver,
             JdbcTemplate jdbcTemplate,
             AuditChainWriter auditChainWriter,
             TenantContext tenantContext) {
+        this(actorResolver, jdbcTemplate, auditChainWriter, tenantContext,
+                new EndpointSecurityValidator(false, ""));
+    }
+
+    @Autowired
+    public GatewayRegistryController(
+            TenantActorResolver actorResolver,
+            JdbcTemplate jdbcTemplate,
+            AuditChainWriter auditChainWriter,
+            TenantContext tenantContext,
+            EndpointSecurityValidator endpointValidator) {
         this.actorResolver = actorResolver;
         this.jdbcTemplate = jdbcTemplate;
         this.auditChainWriter = auditChainWriter;
         this.tenantContext = tenantContext;
+        this.endpointValidator = endpointValidator;
     }
 
     public record RegisterGatewayRequest(
@@ -117,23 +132,14 @@ public class GatewayRegistryController {
         return Map.of("id", gatewayRowId, "status", "DISABLED");
     }
 
-    private static String normalizeAndValidateEndpointUrl(String rawUrl) {
+    private String normalizeAndValidateEndpointUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.isBlank()) {
             return null;
         }
-        String trimmed = rawUrl.trim().replaceAll("/+$", "");
-        URI uri;
         try {
-            uri = URI.create(trimmed);
+            return endpointValidator.validateAndNormalize(rawUrl).toString();
         } catch (IllegalArgumentException exception) {
-            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Gateway endpointUrl is not a valid URI");
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, exception.getMessage());
         }
-        if (uri.getScheme() == null
-                || !"https".equalsIgnoreCase(uri.getScheme())
-                || uri.getHost() == null
-                || uri.getHost().isBlank()) {
-            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Gateway endpointUrl must use https://");
-        }
-        return trimmed;
     }
 }
