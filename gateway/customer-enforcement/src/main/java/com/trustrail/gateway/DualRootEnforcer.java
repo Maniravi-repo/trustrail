@@ -5,13 +5,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -20,23 +17,24 @@ import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Dual-root enforcement coordinator.
- * Closes F-01, F-02, F-03, F-06, F-07, F-08, F-09, and F-10:
  * - Recomputes canonical TRUSTRAIL:PAYMENT:V1: hash from paymentEnvelope
  * - Pins issuer, tenant, key ID, and gateway audience
  * - Requires fresh cloud revocation heartbeat when maxRevocationStalenessSeconds > 0
- * - Consumes the authorization on TrustRail Cloud before calling the connector
- * - Passes the customer-owned Ed25519 co-signature to the connector for verification
- * - Confirms final execution status back to TrustRail Cloud (tracking pending confirms)
+ * - Enforces atomic hierarchical daily spending ceilings (GLOBAL -> ENTITY -> TENANT)
+ * - Consumes the authorization on TrustRail Cloud before calling FinanceConnector
+ * - Passes the customer-owned Ed25519 co-signature to FinanceConnector for verification
+ * - Persists execution outcomes AND confirmation outbox records in the SAME DB transaction
+ * - Rejects cross-tenant, wrong-gateway, or backwards revocation updates loudly
  */
 @Service
 public class DualRootEnforcer {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(DualRootEnforcer.class);
-
     private final GatewaySigner localSigner;
     private final ExecutionLedger ledger;
-    private final MockFinanceConnector connector;
+    private final FinanceConnector connector;
     private final CloudControlPlaneClient cloudClient;
+    private final ConfirmationOutbox outbox;
+    private final OutboxWorker outboxWorker;
     private final ObjectMapper objectMapper;
     private final String gatewayId;
     private final String expectedIssuer;
@@ -44,22 +42,21 @@ public class DualRootEnforcer {
     private final String expectedCloudKeyId;
     private final String cloudPublicKeyX509Base64;
     private final BigDecimal maxSinglePayment;
-    private final BigDecimal dailyCeiling;
+    private final GatewayModels.SpendingCeilingPolicy ceilingPolicy;
     private final String ceilingCurrency;
     private final long maxTokenTtlSeconds;
     private final long maxRevocationStalenessSeconds;
     private final boolean requireCloudSync;
     private final AtomicReference<Instant> lastRevocationSyncAt = new AtomicReference<>(Instant.EPOCH);
-    private final Map<String, PendingConfirm> pendingConfirms = new ConcurrentHashMap<>();
-
-    public record PendingConfirm(String decisionId, String executionReference, String status) { }
 
     @Autowired
     public DualRootEnforcer(
             GatewaySigner localSigner,
             ExecutionLedger ledger,
-            MockFinanceConnector connector,
+            FinanceConnector connector,
             CloudControlPlaneClient cloudClient,
+            ConfirmationOutbox outbox,
+            OutboxWorker outboxWorker,
             ObjectMapper objectMapper,
             @Value("${trustrail.gateway.id:trustrail-local-integration}") String gatewayId,
             @Value("${trustrail.gateway.expected-issuer:}") String expectedIssuer,
@@ -68,6 +65,8 @@ public class DualRootEnforcer {
             @Value("${trustrail.gateway.cloud-public-key-x509-base64:}") String cloudPublicKeyX509Base64,
             @Value("${trustrail.gateway.max-single-payment:5000.00}") BigDecimal maxSinglePayment,
             @Value("${trustrail.gateway.daily-ceiling:25000.00}") BigDecimal dailyCeiling,
+            @Value("${trustrail.gateway.entity-daily-ceiling:25000.00}") BigDecimal entityDailyCeiling,
+            @Value("${trustrail.gateway.tenant-daily-ceiling:25000.00}") BigDecimal tenantDailyCeiling,
             @Value("${trustrail.gateway.ceiling-currency:USD}") String ceilingCurrency,
             @Value("${trustrail.gateway.max-token-ttl-seconds:300}") long maxTokenTtlSeconds,
             @Value("${trustrail.gateway.max-revocation-staleness-seconds:30}") long maxRevocationStalenessSeconds,
@@ -76,6 +75,8 @@ public class DualRootEnforcer {
         this.ledger = ledger;
         this.connector = connector;
         this.cloudClient = cloudClient;
+        this.outbox = outbox;
+        this.outboxWorker = outboxWorker;
         this.objectMapper = objectMapper;
         this.gatewayId = gatewayId;
         this.expectedIssuer = expectedIssuer;
@@ -83,7 +84,8 @@ public class DualRootEnforcer {
         this.expectedCloudKeyId = expectedCloudKeyId;
         this.cloudPublicKeyX509Base64 = cloudPublicKeyX509Base64;
         this.maxSinglePayment = maxSinglePayment;
-        this.dailyCeiling = dailyCeiling;
+        this.ceilingPolicy = new GatewayModels.SpendingCeilingPolicy(
+                dailyCeiling, entityDailyCeiling, tenantDailyCeiling);
         this.ceilingCurrency = ceilingCurrency;
         this.maxTokenTtlSeconds = maxTokenTtlSeconds;
         this.maxRevocationStalenessSeconds = maxRevocationStalenessSeconds;
@@ -122,6 +124,8 @@ public class DualRootEnforcer {
                     "Unsupported paymentEnvelope schemaVersion");
         }
         String envTenantId = requireEnvelopeText(envelope, "tenantId");
+        String envEntityId = envelope.get("entityId") == null || String.valueOf(envelope.get("entityId")).isBlank()
+                ? "default" : String.valueOf(envelope.get("entityId"));
         String envAgentId = requireEnvelopeText(envelope, "agentId");
         String envMandateId = requireEnvelopeText(envelope, "mandateId");
         String envIntegrationId = requireEnvelopeText(envelope, "integrationId");
@@ -249,16 +253,16 @@ public class DualRootEnforcer {
                 + CanonicalJson.canonicalAmount(envAmount) + ":" + envCurrency + ":" + envBeneficiaryFingerprint;
         String localCoSignature = localSigner.sign(coSignInput.getBytes(StandardCharsets.UTF_8));
 
-        // 7. Atomically reserve global daily ceiling and jti locally as EXECUTING.
+        // 7. Atomically reserve hierarchical ceilings (GLOBAL -> ENTITY -> TENANT) and jti.
         Instant now = Instant.now();
         String idempotencyRef = "TR-" + jti;
         GatewayModels.LedgerEntry reservation = new GatewayModels.LedgerEntry(
-                jti, expectedTenantId, mandateId, computedHash, envAmount, envCurrency,
+                jti, expectedTenantId, envEntityId, mandateId, computedHash, envAmount, envCurrency,
                 idempotencyRef, "EXECUTING", localCoSignature, localSigner.keyId(), now, now);
 
         boolean reserved;
         try {
-            reserved = ledger.tryReserve(reservation, dailyCeiling, now);
+            reserved = ledger.tryReserve(reservation, ceilingPolicy, now);
         } catch (IllegalStateException ceilingExceeded) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, ceilingExceeded.getMessage());
         }
@@ -266,7 +270,7 @@ public class DualRootEnforcer {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Authorization receipt jti already consumed");
         }
 
-        // 8. Consume authorization in TrustRail Cloud BEFORE calling the finance connector (F-03).
+        // 8. Consume authorization in TrustRail Cloud BEFORE calling the finance connector.
         if (requireCloudSync) {
             try {
                 cloudClient.consume(request.authorizationToken(), computedHash, gatewayId, "gw-con-" + jti);
@@ -276,56 +280,36 @@ public class DualRootEnforcer {
             }
         }
 
-        // 9. Execute with customer co-signature verified by the connector (F-09).
+        // 9. Execute with customer co-signature verified by FinanceConnector;
+        //    commit outcome AND confirmation outbox atomically in the same transaction.
         GatewayModels.ExecutionOutcome outcome;
         try {
             outcome = connector.execute(
                     jti, idempotencyRef, envAmount, envCurrency, envBeneficiaryFingerprint,
                     coSignInput, localCoSignature);
         } catch (Exception exception) {
-            GatewayModels.LedgerEntry unknown = ledger.updateOutcome(jti, "UNKNOWN", idempotencyRef);
-            tryConfirmCloud(jti, decisionId, unknown.executionReference(), "UNKNOWN");
+            ledger.updateOutcomeAndEnqueueConfirm(jti, decisionId, "UNKNOWN", idempotencyRef, requireCloudSync);
+            if (requireCloudSync) {
+                outboxWorker.runOnce();
+            }
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
                     "Downstream connector error; payment marked UNKNOWN for reconciliation");
         }
 
-        GatewayModels.LedgerEntry updated = ledger.updateOutcome(jti, outcome.status(), outcome.executionReference());
-        tryConfirmCloud(jti, decisionId, updated.executionReference(), updated.status());
+        GatewayModels.LedgerEntry updated = ledger.updateOutcomeAndEnqueueConfirm(
+                jti, decisionId, outcome.status(), outcome.executionReference(), requireCloudSync);
+        if (requireCloudSync) {
+            outboxWorker.runOnce();
+        }
         return updated;
     }
 
     public int flushPendingConfirmations() {
-        int flushed = 0;
-        for (Map.Entry<String, PendingConfirm> entry : pendingConfirms.entrySet()) {
-            String jti = entry.getKey();
-            PendingConfirm pc = entry.getValue();
-            try {
-                cloudClient.confirm(pc.decisionId(), pc.executionReference(), pc.status(), "gw-cnf-" + jti);
-                pendingConfirms.remove(jti);
-                flushed++;
-            } catch (Exception exception) {
-                LOGGER.warn("Deferred cloud confirmation retry failed for jti={}: {}", jti, exception.getMessage());
-            }
-        }
-        return flushed;
+        return outboxWorker.runOnce();
     }
 
-    public int pendingConfirmCount() {
-        return pendingConfirms.size();
-    }
-
-    private void tryConfirmCloud(String jti, String decisionId, String executionReference, String status) {
-        if (!requireCloudSync) {
-            return;
-        }
-        try {
-            cloudClient.confirm(decisionId, executionReference, status, "gw-cnf-" + jti);
-            pendingConfirms.remove(jti);
-        } catch (Exception exception) {
-            pendingConfirms.put(jti, new PendingConfirm(decisionId, executionReference, status));
-            LOGGER.warn("Queued cloud confirmation for retry (jti={}, status={}): {}",
-                    jti, status, exception.getMessage());
-        }
+    public long pendingConfirmCount() {
+        return outbox.countPending();
     }
 
     public GatewayModels.LedgerEntry reconcile(String jti) {
@@ -337,24 +321,66 @@ public class DualRootEnforcer {
         String confirmed = connector.queryStatus(existing.executionReference());
         if ("UNKNOWN".equals(confirmed)) {
             if (!"UNKNOWN".equals(existing.status())) {
-                return ledger.updateOutcome(jti, "UNKNOWN", existing.executionReference());
+                return ledger.updateOutcomeAndEnqueueConfirm(
+                        jti, jti, "UNKNOWN", existing.executionReference(), requireCloudSync);
             }
             return existing;
         }
-        GatewayModels.LedgerEntry resolved = ledger.updateOutcome(jti, confirmed, existing.executionReference());
-        tryConfirmCloud(jti, jti, resolved.executionReference(), resolved.status());
+        GatewayModels.LedgerEntry resolved = ledger.updateOutcomeAndEnqueueConfirm(
+                jti, jti, confirmed, existing.executionReference(), requireCloudSync);
+        if (requireCloudSync) {
+            outboxWorker.runOnce();
+        }
         return resolved;
     }
 
     public void applyRevocation(GatewayModels.RevocationUpdateRequest request) {
+        if (request == null || request.tenantId() == null || request.tenantId().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Revocation tenantId is required");
+        }
+        if (request.gatewayId() == null || request.gatewayId().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Revocation gatewayId is required");
+        }
+        if (expectedTenantId != null && !expectedTenantId.isBlank()
+                && !expectedTenantId.equals(request.tenantId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Revocation tenantId does not match pinned gateway tenant");
+        }
+        if (!gatewayId.equals(request.gatewayId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Revocation gatewayId does not match this gateway");
+        }
+        if (request.tenantEpoch() < 0 || request.mandateEpoch() < 0) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Revocation epochs cannot be negative");
+        }
+        long currentTenantFloor = ledger.tenantEpochFloor(request.tenantId());
+        if (request.tenantEpoch() > 0 && request.tenantEpoch() < currentTenantFloor) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Stale tenant revocation epoch rejected (cannot roll back)");
+        }
+        if (request.mandateId() != null && !request.mandateId().isBlank() && request.mandateEpoch() > 0) {
+            long currentMandateFloor = ledger.mandateEpochFloor(request.mandateId());
+            if (request.mandateEpoch() < currentMandateFloor) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "Stale mandate revocation epoch rejected (cannot roll back)");
+            }
+        }
         ledger.advanceEpochs(request.tenantId(), request.tenantEpoch(), request.mandateId(), request.mandateEpoch());
         lastRevocationSyncAt.set(Instant.now());
     }
 
     public GatewayModels.GatewayStatusResponse status() {
         return new GatewayModels.GatewayStatusResponse(
-                gatewayId, localSigner.keyId(), maxSinglePayment, dailyCeiling,
-                ledger.allTenantEpochs(), ledger.allMandateEpochs());
+                gatewayId,
+                localSigner.keyId(),
+                maxSinglePayment,
+                ceilingPolicy.globalDailyCeiling(),
+                ceilingPolicy.entityDailyCeiling(),
+                ceilingPolicy.tenantDailyCeiling(),
+                ledger.allTenantEpochs(),
+                ledger.allMandateEpochs(),
+                outbox.countPending(),
+                outbox.countDeadLetter());
     }
 
     private VerifiedToken verifyCloudToken(String compactJwt) {

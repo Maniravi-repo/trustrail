@@ -20,14 +20,33 @@ public record GatewayModels() {
 
     @JsonIgnoreProperties(ignoreUnknown = false)
     public record RevocationUpdateRequest(
+            String gatewayId,
             String tenantId,
             String mandateId,
             long tenantEpoch,
-            long mandateEpoch) { }
+            long mandateEpoch) {
+        public RevocationUpdateRequest(String tenantId, String mandateId, long tenantEpoch, long mandateEpoch) {
+            this(null, tenantId, mandateId, tenantEpoch, mandateEpoch);
+        }
+    }
+
+    /**
+     * Explicit hierarchical daily spending ceiling policy across three scopes:
+     * GLOBAL (entire gateway), ENTITY (legal entity / BU), and TENANT.
+     */
+    public record SpendingCeilingPolicy(
+            BigDecimal globalDailyCeiling,
+            BigDecimal entityDailyCeiling,
+            BigDecimal tenantDailyCeiling) {
+        public SpendingCeilingPolicy(BigDecimal globalDailyCeiling) {
+            this(globalDailyCeiling, globalDailyCeiling, globalDailyCeiling);
+        }
+    }
 
     public record LedgerEntry(
             String jti,
             String tenantId,
+            String entityId,
             String mandateId,
             String transactionHash,
             BigDecimal amount,
@@ -37,18 +56,42 @@ public record GatewayModels() {
             String localCoSignature,
             String localKeyId,
             Instant consumedAt,
-            Instant updatedAt) { }
+            Instant updatedAt) {
+        public LedgerEntry(
+                String jti, String tenantId, String mandateId, String transactionHash,
+                BigDecimal amount, String currency, String executionReference, String status,
+                String localCoSignature, String localKeyId, Instant consumedAt, Instant updatedAt) {
+            this(jti, tenantId, "default", mandateId, transactionHash, amount, currency,
+                    executionReference, status, localCoSignature, localKeyId, consumedAt, updatedAt);
+        }
+    }
 
     public record ExecutionOutcome(
             String status,
             String executionReference,
             String detail) { }
 
+    public record OutboxRecord(
+            String jti,
+            String decisionId,
+            String executionReference,
+            String executionStatus,
+            String idempotencyKey,
+            String status,
+            int attempts,
+            int maxAttempts,
+            Instant nextAttemptAt,
+            String lastError) { }
+
     public record GatewayStatusResponse(
             String gatewayId,
             String localKeyId,
             BigDecimal maxSinglePayment,
             BigDecimal dailyCeiling,
+            BigDecimal entityDailyCeiling,
+            BigDecimal tenantDailyCeiling,
             Map<String, Long> tenantEpochs,
-            Map<String, Long> mandateEpochs) { }
+            Map<String, Long> mandateEpochs,
+            long pendingOutboxCount,
+            long deadLetterOutboxCount) { }
 }
