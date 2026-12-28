@@ -127,4 +127,44 @@ public class SupplierRepository {
         return findBankAccountByIdForUpdate(tenantId, bankAccountId)
                 .orElseThrow(() -> new IllegalStateException("Bank account disappeared during a locked update"));
     }
+
+    public BankAccountRecord revokeBankAccount(UUID tenantId, UUID bankAccountId) {
+        jdbcTemplate.update("""
+                UPDATE supplier_bank_accounts
+                SET status = 'REVOKED',
+                    account_version = account_version + 1
+                WHERE tenant_id = ? AND id = ?
+                """, tenantId, bankAccountId);
+        return findBankAccountByIdForUpdate(tenantId, bankAccountId)
+                .orElseThrow(() -> new IllegalStateException("Bank account disappeared during a locked update"));
+    }
+
+    public BankAccountRecord changeBankAccount(
+            UUID tenantId, UUID bankAccountId, UUID changedBy, BankAccountChangeRequest request) {
+        jdbcTemplate.update("""
+                UPDATE supplier_bank_accounts
+                SET account_fingerprint = ?,
+                    masked_account = ?,
+                    bank_country = ?,
+                    currency = ?,
+                    evidence_reference = ?,
+                    verification_status = 'PENDING',
+                    created_by = ?,
+                    verified_by = NULL,
+                    verified_at = NULL,
+                    activates_at = NULL,
+                    account_version = account_version + 1
+                WHERE tenant_id = ? AND id = ?
+                """,
+                request.accountFingerprint(),
+                request.maskedAccount(),
+                request.bankCountry(),
+                request.currency(),
+                request.evidenceReference(),
+                changedBy,
+                tenantId,
+                bankAccountId);
+        return findBankAccountByIdForUpdate(tenantId, bankAccountId)
+                .orElseThrow(() -> new IllegalStateException("Bank account disappeared during a locked update"));
+    }
 }

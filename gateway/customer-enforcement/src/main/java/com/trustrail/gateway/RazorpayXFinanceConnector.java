@@ -8,6 +8,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -30,29 +31,32 @@ import org.springframework.stereotype.Component;
  * RazorpayX Payouts v1 ({@code /v1/payouts}) implementation of {@link FinanceConnector}
  * using pure JDK {@link HttpClient} (no extra SDK dependency surface).
  *
- * <p>Activated via {@code trustrail.gateway.finance-connector.mode=razorpayx}.
- * Enforces:
- * <ul>
- *   <li>HTTPS-only base URL, no userInfo/fragment, and {@code Redirect.NEVER}</li>
- *   <li>Mandatory local Ed25519 co-signature verification before any network call</li>
- *   <li>Mandatory server-configured {@code beneficiaryFingerprint -> (fund_account_id, mode, purpose)}
- *       binding; unmapped beneficiaries fail closed with zero outbound calls</li>
- *   <li>{@code allow-live-keys=false} safety default rejecting {@code rzp_live_*} keys
- *       until explicitly enabled for production cutover</li>
- *   <li>Exact minor-unit (paise) conversion (rejects sub-paise amounts)</li>
- *   <li>HTTP Basic authentication, {@code X-Payout-Idempotency}, and {@code queue_if_low_balance=false}</li>
- *   <li>Fail-safe mapping: {@code queued}/{@code pending}/{@code processing}/{@code 3xx}/
- *       {@code 409}/{@code 429}/{@code 5xx}/timeouts return {@code UNKNOWN} for reconciliation</li>
- * </ul>
+ * <p>Enforces beneficiary lifecycle checks before any outbound HTTP call:
+ * {@code verified=true}, {@code status=ACTIVE} (rejects {@code REVOKED}),
+ * exact {@code supplierId} binding (when invoked via {@link #executeBound}),
+ * and cooling-off ({@code activatesAt <= now}).
  */
 @Component
 @ConditionalOnProperty(name = "trustrail.gateway.finance-connector.mode", havingValue = "razorpayx")
 public class RazorpayXFinanceConnector implements FinanceConnector {
 
-    public record BeneficiaryDestination(String fundAccountId, String mode, String purpose) { }
+    public record BeneficiaryDestination(
+            String supplierId,
+            String fundAccountId,
+            String mode,
+            String purpose,
+            boolean verified,
+            String status,
+            String activatesAt) {
+
+        public BeneficiaryDestination(String fundAccountId, String mode, String purpose) {
+            this("", fundAccountId, mode, purpose, true, "ACTIVE", "");
+        }
+    }
 
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final Set<String> ALLOWED_MODES = Set.of("NEFT", "RTGS", "IMPS", "UPI");
+    private static final Set<String> ALLOWED_STATUSES = Set.of("ACTIVE", "REVOKED");
 
     private final URI baseUri;
     private final String authorizationHeader;
@@ -144,6 +148,20 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
             String beneficiaryFingerprint,
             String coSignInput,
             String localCoSignature) {
+        return executeBound(jti, idempotencyReference, amount, currency, null,
+                beneficiaryFingerprint, coSignInput, localCoSignature);
+    }
+
+    @Override
+    public GatewayModels.ExecutionOutcome executeBound(
+            String jti,
+            String idempotencyReference,
+            BigDecimal amount,
+            String currency,
+            @Nullable String supplierId,
+            String beneficiaryFingerprint,
+            String coSignInput,
+            String localCoSignature) {
         if (coSignInput == null || localCoSignature == null || localCoSignature.isBlank()
                 || !GatewaySigner.verifyEd25519(
                         trustedPublicKeyX509Base64,
@@ -159,6 +177,8 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
                     "RazorpayXFinanceConnector rejected payout: unmapped/unverified beneficiaryFingerprint="
                             + normalizedFingerprint);
         }
+        enforceDestinationLifecycle(destination, supplierId, normalizedFingerprint);
+
         long minorUnits;
         try {
             minorUnits = amount.movePointRight(2).longValueExact();
@@ -173,6 +193,9 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
         Map<String, Object> notes = new LinkedHashMap<>();
         notes.put("trustrail_jti", jti);
         notes.put("beneficiary_fingerprint", normalizedFingerprint);
+        if (!destination.supplierId().isBlank()) {
+            notes.put("supplier_id", destination.supplierId());
+        }
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("account_number", accountNumber);
@@ -240,6 +263,32 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
         }
     }
 
+    private static void enforceDestinationLifecycle(
+            BeneficiaryDestination destination, @Nullable String supplierId, String fingerprint) {
+        if (!destination.verified()) {
+            throw new SecurityException(
+                    "RazorpayXFinanceConnector rejected payout: beneficiary is not verified (" + fingerprint + ")");
+        }
+        if (!"ACTIVE".equals(destination.status())) {
+            throw new SecurityException(
+                    "RazorpayXFinanceConnector rejected payout: beneficiary status is "
+                            + destination.status() + " (" + fingerprint + ")");
+        }
+        if (!destination.supplierId().isBlank() && supplierId != null && !supplierId.isBlank()
+                && !destination.supplierId().equals(supplierId.trim())) {
+            throw new SecurityException(
+                    "RazorpayXFinanceConnector rejected payout: beneficiary supplierId mismatch for " + fingerprint);
+        }
+        if (!destination.activatesAt().isBlank()) {
+            Instant activates = Instant.parse(destination.activatesAt());
+            if (activates.isAfter(Instant.now())) {
+                throw new SecurityException(
+                        "RazorpayXFinanceConnector rejected payout: beneficiary is still in cooling-off until "
+                                + activates);
+            }
+        }
+    }
+
     private GatewayModels.ExecutionOutcome mapPayoutResponse(String body, String defaultRef) {
         try {
             JsonNode node = objectMapper.readTree(body);
@@ -288,6 +337,7 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
             if (fp.isBlank() || dest == null) {
                 throw new IllegalStateException("RazorpayX beneficiary destination entry must not be blank/null");
             }
+            String supplierId = dest.supplierId() == null ? "" : dest.supplierId().trim();
             String fundAccountId = dest.fundAccountId() == null ? "" : dest.fundAccountId().trim();
             if (!fundAccountId.startsWith("fa_") || fundAccountId.length() <= 3) {
                 throw new IllegalStateException(
@@ -301,7 +351,19 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
             String purpose = (dest.purpose() == null || dest.purpose().isBlank())
                     ? "payout"
                     : dest.purpose().trim();
-            normalized.put(fp, new BeneficiaryDestination(fundAccountId, mode, purpose));
+            String status = (dest.status() == null || dest.status().isBlank())
+                    ? "ACTIVE"
+                    : dest.status().trim().toUpperCase(Locale.ROOT);
+            if (!ALLOWED_STATUSES.contains(status)) {
+                throw new IllegalStateException(
+                        "RazorpayX status for beneficiary " + fp + " must be one of " + ALLOWED_STATUSES);
+            }
+            String activatesAt = dest.activatesAt() == null ? "" : dest.activatesAt().trim();
+            if (!activatesAt.isBlank()) {
+                Instant.parse(activatesAt); // validate ISO-8601 format at startup
+            }
+            normalized.put(fp, new BeneficiaryDestination(
+                    supplierId, fundAccountId, mode, purpose, dest.verified(), status, activatesAt));
         }
         return Collections.unmodifiableMap(normalized);
     }
@@ -313,7 +375,7 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
         return switch (status.trim().toLowerCase(Locale.ROOT)) {
             case "processed" -> "SUCCEEDED";
             case "rejected", "cancelled", "reversed" -> "FAILED";
-            default -> "UNKNOWN"; // queued, pending, processing, or unrecognized must reconcile
+            default -> "UNKNOWN";
         };
     }
 

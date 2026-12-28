@@ -32,6 +32,7 @@ import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
 import com.trustrail.api.authorization.DecisionSigner;
 import com.trustrail.api.authorization.DecisionSigningService;
+import com.trustrail.api.authorization.TenantDecisionSignerResolver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.BeanCreationException;
@@ -193,6 +194,29 @@ class BackendProductionConfigValidatorTest {
         assertTrue(rootMessage(assertThrows(BeanCreationException.class, () -> startContext(noIdentityPin)))
                 .contains("require-peer-identity-binding"));
 
+        // 8c. Tenant KMS isolation mandatory in production unless explicitly opted into shared key.
+        Map<String, Object> noIsolation = new HashMap<>(valid);
+        noIsolation.put("trustrail.authorization.signing.require-tenant-isolated-keys", "false");
+        noIsolation.put("trustrail.authorization.signing.allow-shared-key-in-production", "false");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContextWithSigner(noIsolation, hardwareSigner(pubB64))))
+                .contains("require-tenant-isolated-keys"));
+
+        Map<String, Object> isolationNoKeys = new HashMap<>(valid);
+        isolationNoKeys.put("trustrail.authorization.signing.require-tenant-isolated-keys", "true");
+        isolationNoKeys.put("trustrail.authorization.signing.allow-shared-key-in-production", "false");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContextWithSigner(isolationNoKeys, hardwareSigner(pubB64))))
+                .contains("no dedicated tenant KMS signers"));
+
+        // Explicit shared-key approval allows startup with a hardware-backed signer.
+        Map<String, Object> sharedApproved = new HashMap<>(valid);
+        sharedApproved.put("trustrail.authorization.signing.require-tenant-isolated-keys", "false");
+        sharedApproved.put("trustrail.authorization.signing.allow-shared-key-in-production", "true");
+        try (AnnotationConfigApplicationContext ctx = startContextWithSigner(sharedApproved, hardwareSigner(pubB64))) {
+            assertTrue(ctx.getBean(DecisionSigner.class).isHardwareBacked());
+        }
+
         // 9. Non-production mode skips enforcement for local dev.
         Map<String, Object> dev = new HashMap<>();
         dev.put("trustrail.production-mode", "false");
@@ -252,6 +276,8 @@ class BackendProductionConfigValidatorTest {
         props.put("trustrail.authorization.signing.provider", "aws-kms");
         props.put("trustrail.authorization.signing-key-id", "aws-kms-prod-k1");
         props.put("trustrail.authorization.require-hardware-backed-signer", "false");
+        props.put("trustrail.authorization.signing.require-tenant-isolated-keys", "false");
+        props.put("trustrail.authorization.signing.allow-shared-key-in-production", "true");
         return props;
     }
 

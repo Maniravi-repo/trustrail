@@ -105,4 +105,40 @@ public class SupplierPassportService {
         auditRepository.bankAccountVerified(actor.tenantId(), actor.userId(), verified);
         return BankAccountResponse.from(verified);
     }
+
+    @Transactional
+    public BankAccountResponse changeBankAccount(
+            TenantActor actor, UUID bankAccountId, BankAccountChangeRequest request) {
+        tenantContext.setTenant(actor.tenantId());
+        BankAccountRecord existing = supplierRepository.findBankAccountByIdForUpdate(actor.tenantId(), bankAccountId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Bank account not found in tenant"));
+        if ("REVOKED".equals(existing.status())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "A revoked bank account cannot be modified");
+        }
+        BankAccountRecord updated;
+        try {
+            updated = supplierRepository.changeBankAccount(actor.tenantId(), bankAccountId, actor.userId(), request);
+        } catch (DuplicateKeyException exception) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT, "This account fingerprint already exists for the supplier");
+        }
+        auditRepository.bankAccountChanged(
+                actor.tenantId(), actor.userId(), existing.accountFingerprint(), existing.accountVersion(), updated);
+        return BankAccountResponse.from(updated);
+    }
+
+    @Transactional
+    public BankAccountResponse revokeBankAccount(
+            TenantActor actor, UUID bankAccountId, BankAccountRevokeRequest request) {
+        tenantContext.setTenant(actor.tenantId());
+        BankAccountRecord existing = supplierRepository.findBankAccountByIdForUpdate(actor.tenantId(), bankAccountId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Bank account not found in tenant"));
+        if ("REVOKED".equals(existing.status())) {
+            return BankAccountResponse.from(existing);
+        }
+        BankAccountRecord revoked = supplierRepository.revokeBankAccount(actor.tenantId(), bankAccountId);
+        auditRepository.bankAccountRevoked(
+                actor.tenantId(), actor.userId(), existing.accountVersion(), revoked, request.reason());
+        return BankAccountResponse.from(revoked);
+    }
 }

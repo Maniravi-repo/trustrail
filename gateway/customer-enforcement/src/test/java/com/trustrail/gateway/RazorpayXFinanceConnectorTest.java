@@ -48,7 +48,14 @@ class RazorpayXFinanceConnectorTest {
         String validSig = Base64.getUrlEncoder().withoutPadding().encodeToString(s.sign());
 
         Map<String, RazorpayXFinanceConnector.BeneficiaryDestination> validMap = Map.of(
-                "fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("fa_verified_supplier_1", "NEFT", "vendor bill"));
+                "fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_verified_supplier_1", "NEFT", "vendor bill", true, "ACTIVE", "2020-01-01T00:00:00Z"),
+                "fp-revoked", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_revoked_1", "NEFT", "vendor bill", true, "REVOKED", ""),
+                "fp-unverified", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_unverified_1", "NEFT", "vendor bill", false, "ACTIVE", ""),
+                "fp-cooling", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_cooling_1", "NEFT", "vendor bill", true, "ACTIVE", "2099-01-01T00:00:00Z"));
 
         ObjectMapper om = new ObjectMapper();
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
@@ -121,9 +128,17 @@ class RazorpayXFinanceConnectorTest {
             assertEquals("jti-1", sent.path("notes").path("trustrail_jti").asText());
             assertEquals("fp-1", sent.path("notes").path("beneficiary_fingerprint").asText());
 
-            // 2. Unmapped beneficiary blocked locally with ZERO HTTP calls.
-            assertThrows(SecurityException.class, () -> connector.execute(
-                    "jti-unmapped", "TR-unmapped", new BigDecimal("10.00"), "INR", "fp-unknown", input, validSig));
+            // 2. Unmapped, cross-supplier, revoked, unverified, and cooling-off beneficiaries blocked with ZERO HTTP calls.
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-unmapped", "TR-unmapped", new BigDecimal("10.00"), "INR", "sup-1", "fp-unknown", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-cross-sup", "TR-cross-sup", new BigDecimal("10.00"), "INR", "sup-OTHER", "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-revoked", "TR-revoked", new BigDecimal("10.00"), "INR", "sup-1", "fp-revoked", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-unverified", "TR-unverified", new BigDecimal("10.00"), "INR", "sup-1", "fp-unverified", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-cooling", "TR-cooling", new BigDecimal("10.00"), "INR", "sup-1", "fp-cooling", input, validSig));
             assertEquals(1, postHits.get());
 
             // 3. Forged co-signature blocked locally with ZERO HTTP calls.

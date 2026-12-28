@@ -141,7 +141,7 @@ public class DualRootEnforcer {
         String envCurrency = requireEnvelopeText(action, "currency");
         String envBeneficiaryFingerprint = requireEnvelopeText(action, "beneficiaryFingerprint");
         BigDecimal envAmount = parsePositiveAmount(requireEnvelopeText(action, "amount"));
-        requireEnvelopeText(action, "supplierId");
+        String envSupplierId = requireEnvelopeText(action, "supplierId");
         requireEnvelopeText(action, "bankAccountId");
         requireEnvelopeText(action, "invoiceReference");
         requireEnvelopeText(action, "normalizedInvoiceReference");
@@ -284,8 +284,8 @@ public class DualRootEnforcer {
         //    commit outcome AND confirmation outbox atomically in the same transaction.
         GatewayModels.ExecutionOutcome outcome;
         try {
-            outcome = connector.execute(
-                    jti, idempotencyRef, envAmount, envCurrency, envBeneficiaryFingerprint,
+            outcome = connector.executeBound(
+                    jti, idempotencyRef, envAmount, envCurrency, envSupplierId, envBeneficiaryFingerprint,
                     coSignInput, localCoSignature);
         } catch (Exception exception) {
             ledger.updateOutcomeAndEnqueueConfirm(jti, decisionId, "UNKNOWN", idempotencyRef, requireCloudSync);

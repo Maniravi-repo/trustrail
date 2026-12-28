@@ -69,4 +69,24 @@ public class SupplierController {
         actor.requireAnyRole("ADMIN", "FINANCE");
         return supplierService.verifyBankAccount(actor, bankAccountId);
     }
+
+    @PostMapping("/bank-accounts/{bankAccountId}/change")
+    public BankAccountResponse changeBankAccount(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @PathVariable UUID bankAccountId,
+            @Valid @RequestBody BankAccountChangeRequest request) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        actor.requireAnyRole("ADMIN", "FINANCE");
+        return supplierService.changeBankAccount(actor, bankAccountId, request);
+    }
+
+    @PostMapping("/bank-accounts/{bankAccountId}/revoke")
+    public BankAccountResponse revokeBankAccount(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @PathVariable UUID bankAccountId,
+            @Valid @RequestBody BankAccountRevokeRequest request) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        actor.requireAnyRole("ADMIN", "FINANCE");
+        return supplierService.revokeBankAccount(actor, bankAccountId, request);
+    }
 }

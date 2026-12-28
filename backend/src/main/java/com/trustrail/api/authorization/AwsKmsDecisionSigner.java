@@ -36,6 +36,10 @@ public class AwsKmsDecisionSigner implements DecisionSigner {
         return client.keyId();
     }
 
+    String keyArnOrId() {
+        return client.keyArnOrId();
+    }
+
     @Override
     public String publicKeyX509Base64() {
         return client.publicKeyX509Base64();

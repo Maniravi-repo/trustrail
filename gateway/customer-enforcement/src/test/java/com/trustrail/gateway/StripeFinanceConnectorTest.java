@@ -47,8 +47,18 @@ class StripeFinanceConnectorTest {
         s.update(input.getBytes(StandardCharsets.UTF_8));
         String validSig = Base64.getUrlEncoder().withoutPadding().encodeToString(s.sign());
 
-        Map<String, String> connectMap = Map.of("fp-1", "acct_supplier_001");
-        Map<String, String> payoutMap = Map.of("fp-bank", "ba_verified_001");
+        Map<String, StripeFinanceConnector.BeneficiaryDestination> connectMap = Map.of(
+                "fp-1", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_supplier_001", true, "ACTIVE", "2020-01-01T00:00:00Z"),
+                "fp-revoked", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_revoked_001", true, "REVOKED", ""),
+                "fp-unverified", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_unverified_001", false, "ACTIVE", ""),
+                "fp-cooling", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_cooling_001", true, "ACTIVE", "2099-01-01T00:00:00Z"));
+        Map<String, StripeFinanceConnector.BeneficiaryDestination> payoutMap = Map.of(
+                "fp-bank", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-bank", "ba_verified_001", true, "ACTIVE", "2020-01-01T00:00:00Z"));
 
         ObjectMapper om = new ObjectMapper();
         assertThrows(IllegalStateException.class, () -> new StripeFinanceConnector(
@@ -113,9 +123,17 @@ class StripeFinanceConnectorTest {
             assertTrue(lastForm.get().contains("transfer_group=TR-1"));
             assertTrue(lastForm.get().contains("metadata[trustrail_jti]=jti-1"));
 
-            // Unmapped beneficiary blocked with ZERO HTTP calls.
-            assertThrows(SecurityException.class, () -> transfer.execute(
-                    "jti-u", "TR-u", new BigDecimal("10.00"), "USD", "fp-unknown", input, validSig));
+            // Unmapped, cross-supplier, revoked, unverified, and cooling-off beneficiaries blocked with ZERO HTTP calls.
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-u", "TR-u", new BigDecimal("10.00"), "USD", "sup-1", "fp-unknown", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-sup", "TR-sup", new BigDecimal("10.00"), "USD", "sup-OTHER", "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-rev", "TR-rev", new BigDecimal("10.00"), "USD", "sup-1", "fp-revoked", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-unv", "TR-unv", new BigDecimal("10.00"), "USD", "sup-1", "fp-unverified", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-cool", "TR-cool", new BigDecimal("10.00"), "USD", "sup-1", "fp-cooling", input, validSig));
             assertEquals(1, postHits.get());
 
             // Forged co-signature blocked with ZERO HTTP calls.

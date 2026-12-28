@@ -23,10 +23,15 @@ import org.springframework.stereotype.Component;
  * authenticated {@code tenantId} and controlled server configuration.
  *
  * <p>Callers/agents can never supply a KMS key ARN, role ARN, or ExternalId.
- * When {@code trustrail.authorization.signing.require-tenant-isolated-keys=true},
- * any tenant without a dedicated configured KMS signer fails closed instead of
- * falling back to the shared default signer. Duplicate {@code keyArn} entries
- * across tenants are rejected at startup.
+ * Enforces:
+ * <ul>
+ *   <li>No duplicate KMS {@code keyArn}, logical {@code keyId}, or underlying
+ *       Ed25519 public key between the default signer and any tenant signer,
+ *       or between any two tenant signers</li>
+ *   <li>When {@code trustrail.authorization.signing.require-tenant-isolated-keys=true},
+ *       startup fails if no tenant keys are configured or any active tenant lacks
+ *       a dedicated key, and runtime resolution never falls back to the shared signer</li>
+ * </ul>
  */
 @Component
 public class TenantDecisionSignerResolver {
@@ -67,9 +72,27 @@ public class TenantDecisionSignerResolver {
         this.defaultSigner = defaultSigner;
         this.requireTenantIsolatedKeys = requireTenantIsolatedKeys;
 
+        if (requireTenantIsolatedKeys && (configs == null || configs.isEmpty())) {
+            throw new IllegalStateException(
+                    "require-tenant-isolated-keys=true requires at least one dedicated tenant KMS key mapping (failing closed)");
+        }
+
         Map<UUID, DecisionSigner> resolved = new LinkedHashMap<>();
         List<DecisionSigner> managed = new ArrayList<>();
         Set<String> seenKeyArns = new HashSet<>();
+        Set<String> seenPublicKeys = new HashSet<>();
+        Set<String> seenKeyIds = new HashSet<>();
+
+        if (defaultSigner instanceof AwsKmsDecisionSigner awsDefault && !isBlank(awsDefault.keyArnOrId())) {
+            seenKeyArns.add(awsDefault.keyArnOrId().trim());
+        }
+        if (!isBlank(defaultSigner.publicKeyX509Base64())) {
+            seenPublicKeys.add(defaultSigner.publicKeyX509Base64().trim());
+        }
+        if (!isBlank(defaultSigner.keyId())) {
+            seenKeyIds.add(defaultSigner.keyId().trim());
+        }
+
         if (configs != null) {
             for (Map.Entry<UUID, TenantKeyConfig> entry : configs.entrySet()) {
                 UUID tenantId = entry.getKey();
@@ -84,7 +107,8 @@ public class TenantDecisionSignerResolver {
                 String normalizedArn = cfg.keyArn().trim();
                 if (!seenKeyArns.add(normalizedArn)) {
                     throw new IllegalStateException(
-                            "Duplicate KMS keyArn assigned to multiple tenants: " + normalizedArn + " (failing closed)");
+                            "Duplicate KMS keyArn detected (shared with default signer or another tenant): "
+                                    + normalizedArn + " (failing closed)");
                 }
                 if (!isBlank(cfg.assumeRoleArn()) && isBlank(cfg.externalId())) {
                     throw new IllegalStateException(
@@ -95,6 +119,26 @@ public class TenantDecisionSignerResolver {
                 if (signer == null) {
                     throw new IllegalStateException(
                             "Signer factory returned null for tenantId=" + tenantId + " (failing closed)");
+                }
+                String pubKey = signer.publicKeyX509Base64();
+                if (isBlank(pubKey)) {
+                    throw new IllegalStateException(
+                            "Tenant signer for " + tenantId + " returned a blank public key (failing closed)");
+                }
+                if (!seenPublicKeys.add(pubKey.trim())) {
+                    throw new IllegalStateException(
+                            "Duplicate signing public key detected for tenantId=" + tenantId
+                                    + " (shared with default signer or another tenant; failing closed)");
+                }
+                String logicalKeyId = signer.keyId();
+                if (isBlank(logicalKeyId)) {
+                    throw new IllegalStateException(
+                            "Tenant signer for " + tenantId + " returned a blank keyId (failing closed)");
+                }
+                if (!seenKeyIds.add(logicalKeyId.trim())) {
+                    throw new IllegalStateException(
+                            "Duplicate signing keyId detected for tenantId=" + tenantId
+                                    + " (shared with default signer or another tenant; failing closed)");
                 }
                 resolved.put(tenantId, signer);
                 managed.add(signer);
@@ -111,6 +155,35 @@ public class TenantDecisionSignerResolver {
         return new TenantDecisionSignerResolver(defaultSigner, Map.of(), false, cfg -> {
             throw new IllegalStateException("No tenant KMS signer configured");
         });
+    }
+
+    public boolean isRequireTenantIsolatedKeys() {
+        return requireTenantIsolatedKeys;
+    }
+
+    public int tenantSignerCount() {
+        return tenantSigners.size();
+    }
+
+    /**
+     * Verifies at startup that every active tenant in the database has a
+     * dedicated tenant-scoped signer when tenant isolation is required.
+     */
+    public void verifyTenantsCovered(Collection<UUID> activeTenantIds) {
+        if (!requireTenantIsolatedKeys || activeTenantIds == null) {
+            return;
+        }
+        List<UUID> missing = new ArrayList<>();
+        for (UUID tenantId : activeTenantIds) {
+            if (tenantId != null && !tenantSigners.containsKey(tenantId)) {
+                missing.add(tenantId);
+            }
+        }
+        if (!missing.isEmpty()) {
+            throw new IllegalStateException(
+                    "Tenant KMS isolation requires dedicated keys for all active tenants; missing keys for: "
+                            + missing + " (failing closed)");
+        }
     }
 
     public DecisionSigner resolveForTenant(UUID tenantId) {
