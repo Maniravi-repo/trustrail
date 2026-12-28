@@ -14,6 +14,11 @@ export default defineConfig({
         target: 'http://localhost:8081',
         changeOrigin: true,
       },
+      '/gateway': {
+        target: 'https://localhost:8090',
+        changeOrigin: true,
+        secure: false,
+      },
       '/oidc': {
         target: 'http://localhost:8082',
         changeOrigin: true,

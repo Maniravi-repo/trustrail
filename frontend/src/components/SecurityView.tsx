@@ -78,7 +78,7 @@ export function SecurityView({
   const [obligations, setObligations] = useState<BusinessObligation[]>([]);
   const [gwId, setGwId] = useState('');
   const [gwName, setGwName] = useState('');
-  const [gwUrl, setGwUrl] = useState('http://localhost:8090');
+  const [gwUrl, setGwUrl] = useState('https://gateway.example.com');
   const [obSupplierId, setObSupplierId] = useState(suppliers[0]?.id ?? '');
   const [obInvoice, setObInvoice] = useState('');
   const [obPeriod, setObPeriod] = useState('2026-12');

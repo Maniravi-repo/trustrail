@@ -25,7 +25,7 @@ import {
   IconXCircle,
 } from './Icons';
 
-export type ConsoleTab = 'overview' | 'simulator' | 'registry' | 'mandates' | 'policies' | 'approvals' | 'security' | 'audit';
+export type ConsoleTab = 'overview' | 'simulator' | 'registry' | 'mandates' | 'policies' | 'approvals' | 'security' | 'gateway-ops' | 'audit';
 export type DemoPreset = 'allow' | 'wrong-account' | 'over-limit' | 'approval';
 
 interface OverviewViewProps {
