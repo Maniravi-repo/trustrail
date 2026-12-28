@@ -246,6 +246,32 @@ class JdbcExecutionLedgerIntegrationTest {
     }
 
     @Test
+    void beneficiaryRevocationStatePropagatesAcrossNodesAndPreventsRollback() {
+        JdbcConfirmationOutbox outbox = new JdbcConfirmationOutbox(jdbc);
+        JdbcExecutionLedger nodeA = new JdbcExecutionLedger(jdbc, outbox);
+        JdbcExecutionLedger nodeB = new JdbcExecutionLedger(jdbc, outbox);
+        String tenantId = "tenant-ben-" + UUID.randomUUID();
+        String baId = "ba-" + UUID.randomUUID();
+
+        // Node A records PENDING v2 change -> Node B immediately observes it.
+        tx.executeWithoutResult(s -> nodeA.recordBeneficiaryState(
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 2, "PENDING", 1700000100L)));
+        assertEquals("PENDING", nodeB.findBeneficiaryState(tenantId, baId).orElseThrow().status());
+        assertEquals(2, nodeB.findBeneficiaryState(tenantId, baId).orElseThrow().accountVersion());
+
+        // Stale rollback (v1 < v2) on Node B MUST fail closed.
+        assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(s -> nodeB.recordBeneficiaryState(
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v1", 1, "ACTIVE", 1700000200L))));
+
+        // Revoke at v2 on Node B -> Node A sees REVOKED and cannot revert to ACTIVE even at v3.
+        tx.executeWithoutResult(s -> nodeB.recordBeneficiaryState(
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 2, "REVOKED", 1700000300L)));
+        assertEquals("REVOKED", nodeA.findBeneficiaryState(tenantId, baId).orElseThrow().status());
+        assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(s -> nodeA.recordBeneficiaryState(
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 3, "ACTIVE", 1700000400L))));
+    }
+
+    @Test
     void transactionRollbackLeavesNoReservationOutboxOrEpochLeak() {
         JdbcConfirmationOutbox outbox = new JdbcConfirmationOutbox(jdbc);
         JdbcExecutionLedger nodeA = new JdbcExecutionLedger(jdbc, outbox);

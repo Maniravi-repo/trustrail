@@ -8,10 +8,16 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 import javax.net.ssl.SSLContext;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,31 +27,57 @@ import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
 /**
- * Stripe Payouts v1 ({@code /v1/payouts}) implementation of {@link FinanceConnector}
- * using pure JDK {@link HttpClient} (no extra SDK dependency surface).
+ * Stripe beneficiary-bound {@link FinanceConnector} using pure JDK {@link HttpClient}
+ * (no extra SDK dependency surface).
  *
- * <p>Activated via {@code trustrail.gateway.finance-connector.mode=stripe}.
- * Enforces:
- * <ul>
- *   <li>HTTPS-only base URL, no userInfo/fragment, and {@code Redirect.NEVER}</li>
- *   <li>Mandatory local Ed25519 co-signature verification before any network call</li>
- *   <li>{@code allow-live-keys=false} safety default rejecting {@code sk_live_*} keys
- *       until explicitly enabled for production cutover</li>
- *   <li>Exact minor-unit conversion (rejects sub-cent amounts)</li>
- *   <li>Strict {@code Idempotency-Key} forwarding</li>
- *   <li>Fail-safe mapping: {@code pending}/{@code in_transit}/{@code 3xx}/{@code 409}/
- *       {@code 429}/{@code 5xx}/timeouts return {@code UNKNOWN} for reconciliation</li>
- * </ul>
+ * <p>Explicitly separates {@code connect_transfer} ({@code POST /v1/transfers},
+ * {@code destination=acct_*}) for third-party vendor payouts from {@code payout}
+ * ({@code POST /v1/payouts}, {@code destination=ba_*}/{@code card_*}) for verified
+ * own/connected bank accounts, and enforces beneficiary lifecycle checks
+ * ({@code verified=true}, {@code status=ACTIVE}, {@code supplierId} match,
+ * and cooling-off {@code activatesAt <= now}) before any outbound HTTP call.
  */
 @Component
 @ConditionalOnProperty(name = "trustrail.gateway.finance-connector.mode", havingValue = "stripe")
 public class StripeFinanceConnector implements FinanceConnector {
 
+    public enum Rail {
+        CONNECT_TRANSFER,
+        PAYOUT;
+
+        static Rail parse(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return CONNECT_TRANSFER;
+            }
+            return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+                case "connect_transfer", "transfer" -> CONNECT_TRANSFER;
+                case "payout" -> PAYOUT;
+                default -> throw new IllegalStateException(
+                        "Invalid Stripe rail '" + raw + "'; expected 'connect_transfer' or 'payout'");
+            };
+        }
+    }
+
+    public record BeneficiaryDestination(
+            String supplierId,
+            String destinationId,
+            boolean verified,
+            String status,
+            String activatesAt) {
+
+        public BeneficiaryDestination(String destinationId) {
+            this("", destinationId, true, "ACTIVE", "");
+        }
+    }
+
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
+    private static final Set<String> ALLOWED_STATUSES = Set.of("ACTIVE", "REVOKED");
 
     private final URI baseUri;
     private final String secretKey;
     private final String trustedPublicKeyX509Base64;
+    private final Rail rail;
+    private final Map<String, BeneficiaryDestination> beneficiaryDestinations;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
@@ -56,7 +88,9 @@ public class StripeFinanceConnector implements FinanceConnector {
             @Value("${trustrail.gateway.finance-connector.stripe.base-url:https://api.stripe.com}") String baseUrl,
             @Value("${trustrail.gateway.finance-connector.stripe.secret-key:}") String secretKey,
             @Value("${trustrail.gateway.finance-connector.stripe.allow-live-keys:false}") boolean allowLiveKeys,
-            @Value("${trustrail.gateway.finance-connector.stripe.trusted-public-key-x509-base64:}") String configuredPubKey) {
+            @Value("${trustrail.gateway.finance-connector.stripe.rail:connect_transfer}") String rail,
+            @Value("${trustrail.gateway.finance-connector.stripe.trusted-public-key-x509-base64:}") String configuredPubKey,
+            @Value("${trustrail.gateway.finance-connector.stripe.beneficiary-destinations-json:}") String beneficiaryDestinationsJson) {
         this(objectMapper,
                 (configuredPubKey != null && !configuredPubKey.isBlank())
                         ? configuredPubKey.trim()
@@ -64,6 +98,8 @@ public class StripeFinanceConnector implements FinanceConnector {
                 baseUrl,
                 secretKey,
                 allowLiveKeys,
+                Rail.parse(rail),
+                parseDestinations(objectMapper, beneficiaryDestinationsJson),
                 null);
     }
 
@@ -73,10 +109,13 @@ public class StripeFinanceConnector implements FinanceConnector {
             String baseUrl,
             String secretKey,
             boolean allowLiveKeys,
+            Rail rail,
+            Map<String, BeneficiaryDestination> beneficiaryDestinations,
             @Nullable SSLContext sslContext) {
         this.objectMapper = objectMapper;
         this.trustedPublicKeyX509Base64 = trustedPublicKeyX509Base64 == null ? "" : trustedPublicKeyX509Base64.trim();
         this.secretKey = secretKey == null ? "" : secretKey.trim();
+        this.rail = rail == null ? Rail.CONNECT_TRANSFER : rail;
         this.baseUri = HttpFinanceConnector.validateHttpsBaseUri(
                 baseUrl, "trustrail.gateway.finance-connector.stripe.base-url");
         if (this.secretKey.isBlank()) {
@@ -90,6 +129,7 @@ public class StripeFinanceConnector implements FinanceConnector {
             throw new IllegalStateException(
                     "StripeFinanceConnector requires a trusted customer Ed25519 public key (failing closed)");
         }
+        this.beneficiaryDestinations = validateDestinations(this.rail, beneficiaryDestinations);
         HttpClient.Builder builder = HttpClient.newBuilder()
                 .connectTimeout(TIMEOUT)
                 .followRedirects(HttpClient.Redirect.NEVER);
@@ -113,14 +153,37 @@ public class StripeFinanceConnector implements FinanceConnector {
             String beneficiaryFingerprint,
             String coSignInput,
             String localCoSignature) {
+        return executeBound(jti, idempotencyReference, amount, currency, null,
+                beneficiaryFingerprint, coSignInput, localCoSignature);
+    }
+
+    @Override
+    public GatewayModels.ExecutionOutcome executeBound(
+            String jti,
+            String idempotencyReference,
+            BigDecimal amount,
+            String currency,
+            @Nullable String supplierId,
+            String beneficiaryFingerprint,
+            String coSignInput,
+            String localCoSignature) {
         if (coSignInput == null || localCoSignature == null || localCoSignature.isBlank()
                 || !GatewaySigner.verifyEd25519(
                         trustedPublicKeyX509Base64,
                         coSignInput.getBytes(StandardCharsets.UTF_8),
                         localCoSignature)) {
             throw new SecurityException(
-                    "StripeFinanceConnector rejected payout: invalid or missing customer Ed25519 co-signature");
+                    "StripeFinanceConnector rejected execution: invalid or missing customer Ed25519 co-signature");
         }
+        String normalizedFingerprint = beneficiaryFingerprint == null ? "" : beneficiaryFingerprint.trim();
+        BeneficiaryDestination destination = beneficiaryDestinations.get(normalizedFingerprint);
+        if (destination == null) {
+            throw new SecurityException(
+                    "StripeFinanceConnector rejected execution: unmapped/unverified beneficiaryFingerprint="
+                            + normalizedFingerprint);
+        }
+        enforceDestinationLifecycle(destination, supplierId, normalizedFingerprint);
+
         long minorUnits;
         try {
             minorUnits = amount.movePointRight(2).longValueExact();
@@ -132,28 +195,37 @@ public class StripeFinanceConnector implements FinanceConnector {
                     "FAILED", idempotencyReference, "Invalid payout amount precision: " + amount);
         }
 
-        String form = "amount=" + minorUnits
-                + "&currency=" + encode(currency.toLowerCase(Locale.ROOT))
-                + "&metadata[trustrail_jti]=" + encode(jti)
-                + "&metadata[idempotency_ref]=" + encode(idempotencyReference)
-                + "&metadata[beneficiary_fingerprint]=" + encode(beneficiaryFingerprint);
+        StringBuilder form = new StringBuilder();
+        form.append("amount=").append(minorUnits)
+                .append("&currency=").append(encode(currency.toLowerCase(Locale.ROOT)))
+                .append("&destination=").append(encode(destination.destinationId()));
+        if (rail == Rail.CONNECT_TRANSFER) {
+            form.append("&transfer_group=").append(encode(idempotencyReference));
+        }
+        form.append("&metadata[trustrail_jti]=").append(encode(jti))
+                .append("&metadata[idempotency_ref]=").append(encode(idempotencyReference))
+                .append("&metadata[beneficiary_fingerprint]=").append(encode(normalizedFingerprint));
+        if (!destination.supplierId().isBlank()) {
+            form.append("&metadata[supplier_id]=").append(encode(destination.supplierId()));
+        }
 
+        String endpoint = rail == Rail.CONNECT_TRANSFER ? "/v1/transfers" : "/v1/payouts";
         try {
-            HttpRequest request = HttpRequest.newBuilder(URI.create(baseUri + "/v1/payouts"))
+            HttpRequest request = HttpRequest.newBuilder(URI.create(baseUri + endpoint))
                     .timeout(TIMEOUT)
                     .header("Authorization", "Bearer " + secretKey)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .header("Idempotency-Key", idempotencyReference)
-                    .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
+                    .POST(HttpRequest.BodyPublishers.ofString(form.toString(), StandardCharsets.UTF_8))
                     .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             int code = response.statusCode();
             if (code >= 200 && code < 300) {
-                return mapPayoutResponse(response.body(), idempotencyReference);
+                return mapSuccessResponse(response.body(), idempotencyReference);
             }
             if (code == 400 || code == 401 || code == 402 || code == 403 || code == 422) {
                 return new GatewayModels.ExecutionOutcome(
-                        "FAILED", idempotencyReference, "Stripe rejected payout with HTTP " + code);
+                        "FAILED", idempotencyReference, "Stripe rejected " + rail + " with HTTP " + code);
             }
             return new GatewayModels.ExecutionOutcome(
                     "UNKNOWN", idempotencyReference, "Ambiguous Stripe HTTP " + code + "; reconcile before retry");
@@ -171,9 +243,10 @@ public class StripeFinanceConnector implements FinanceConnector {
         if (executionReference == null || executionReference.isBlank()) {
             return "UNKNOWN";
         }
+        String endpoint = rail == Rail.CONNECT_TRANSFER ? "/v1/transfers/" : "/v1/payouts/";
         try {
             HttpRequest request = HttpRequest.newBuilder(
-                            URI.create(baseUri + "/v1/payouts/" + encode(executionReference)))
+                            URI.create(baseUri + endpoint + encode(executionReference)))
                     .timeout(TIMEOUT)
                     .header("Authorization", "Bearer " + secretKey)
                     .GET()
@@ -183,7 +256,7 @@ public class StripeFinanceConnector implements FinanceConnector {
                 return "UNKNOWN";
             }
             JsonNode node = objectMapper.readTree(response.body());
-            return mapStripeStatus(node.path("status").asText(""));
+            return rail == Rail.CONNECT_TRANSFER ? mapTransferStatus(node) : mapPayoutStatus(node.path("status").asText(""));
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             return "UNKNOWN";
@@ -192,32 +265,128 @@ public class StripeFinanceConnector implements FinanceConnector {
         }
     }
 
-    private GatewayModels.ExecutionOutcome mapPayoutResponse(String body, String defaultRef) {
+    private static void enforceDestinationLifecycle(
+            BeneficiaryDestination destination, @Nullable String supplierId, String fingerprint) {
+        if (!destination.verified()) {
+            throw new SecurityException(
+                    "StripeFinanceConnector rejected execution: beneficiary is not verified (" + fingerprint + ")");
+        }
+        if (!"ACTIVE".equals(destination.status())) {
+            throw new SecurityException(
+                    "StripeFinanceConnector rejected execution: beneficiary status is "
+                            + destination.status() + " (" + fingerprint + ")");
+        }
+        if (!destination.supplierId().isBlank() && supplierId != null && !supplierId.isBlank()
+                && !destination.supplierId().equals(supplierId.trim())) {
+            throw new SecurityException(
+                    "StripeFinanceConnector rejected execution: beneficiary supplierId mismatch for " + fingerprint);
+        }
+        if (!destination.activatesAt().isBlank()) {
+            Instant activates = Instant.parse(destination.activatesAt());
+            if (activates.isAfter(Instant.now())) {
+                throw new SecurityException(
+                        "StripeFinanceConnector rejected execution: beneficiary is still in cooling-off until "
+                                + activates);
+            }
+        }
+    }
+
+    private GatewayModels.ExecutionOutcome mapSuccessResponse(String body, String defaultRef) {
         try {
             JsonNode node = objectMapper.readTree(body);
-            String payoutId = node.path("id").asText(defaultRef);
-            if (payoutId == null || payoutId.isBlank()) {
-                payoutId = defaultRef;
+            String id = node.path("id").asText(defaultRef);
+            if (id == null || id.isBlank()) {
+                id = defaultRef;
+            }
+            if (rail == Rail.CONNECT_TRANSFER) {
+                String mapped = mapTransferStatus(node);
+                return new GatewayModels.ExecutionOutcome(mapped, id, "Stripe transfer id=" + id);
             }
             String stripeStatus = node.path("status").asText("");
-            String mapped = mapStripeStatus(stripeStatus);
             return new GatewayModels.ExecutionOutcome(
-                    mapped, payoutId, "Stripe payout status=" + stripeStatus);
+                    mapPayoutStatus(stripeStatus), id, "Stripe payout status=" + stripeStatus);
         } catch (Exception exception) {
             return new GatewayModels.ExecutionOutcome(
                     "UNKNOWN", defaultRef, "Malformed Stripe JSON response; reconcile before retry");
         }
     }
 
-    private static String mapStripeStatus(String status) {
+    private static String mapTransferStatus(JsonNode node) {
+        String id = node.path("id").asText("");
+        if (!id.startsWith("tr_")) {
+            return "UNKNOWN";
+        }
+        return node.path("reversed").asBoolean(false) ? "FAILED" : "SUCCEEDED";
+    }
+
+    private static String mapPayoutStatus(String status) {
         if (status == null) {
             return "UNKNOWN";
         }
         return switch (status.trim().toLowerCase(Locale.ROOT)) {
             case "paid" -> "SUCCEEDED";
             case "failed", "canceled" -> "FAILED";
-            default -> "UNKNOWN"; // pending, in_transit, or unrecognized must reconcile
+            default -> "UNKNOWN";
         };
+    }
+
+    private static Map<String, BeneficiaryDestination> parseDestinations(ObjectMapper mapper, String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            throw new IllegalStateException(
+                    "Stripe beneficiary-destinations-json is required to bind executions to verified destinations (failing closed)");
+        }
+        try {
+            return mapper.readValue(rawJson.trim(),
+                    new TypeReference<LinkedHashMap<String, BeneficiaryDestination>>() { });
+        } catch (Exception exception) {
+            throw new IllegalStateException(
+                    "Invalid Stripe beneficiary-destinations-json configuration (failing closed)", exception);
+        }
+    }
+
+    private static Map<String, BeneficiaryDestination> validateDestinations(
+            Rail rail, Map<String, BeneficiaryDestination> raw) {
+        if (raw == null || raw.isEmpty()) {
+            throw new IllegalStateException(
+                    "Stripe beneficiary destination map must not be empty (failing closed)");
+        }
+        Map<String, BeneficiaryDestination> normalized = new LinkedHashMap<>();
+        for (Map.Entry<String, BeneficiaryDestination> entry : raw.entrySet()) {
+            String fp = entry.getKey() == null ? "" : entry.getKey().trim();
+            BeneficiaryDestination dest = entry.getValue();
+            if (fp.isBlank() || dest == null || dest.destinationId() == null || dest.destinationId().isBlank()) {
+                throw new IllegalStateException("Stripe beneficiary destination entry must not be blank");
+            }
+            String supplierId = dest.supplierId() == null ? "" : dest.supplierId().trim();
+            String destId = dest.destinationId().trim();
+            if (rail == Rail.CONNECT_TRANSFER) {
+                if (!destId.startsWith("acct_") || destId.length() <= 5) {
+                    throw new IllegalStateException(
+                            "Stripe connect_transfer destination for " + fp + " must start with 'acct_'");
+                }
+            } else {
+                boolean validPayoutDest = (destId.startsWith("ba_") && destId.length() > 3)
+                        || (destId.startsWith("card_") && destId.length() > 5);
+                if (!validPayoutDest) {
+                    throw new IllegalStateException(
+                            "Stripe payout destination for " + fp + " must start with 'ba_' or 'card_'");
+                }
+            }
+            String status = (dest.status() == null || dest.status().isBlank())
+                    ? "ACTIVE"
+                    : dest.status().trim().toUpperCase(Locale.ROOT);
+            if (!ALLOWED_STATUSES.contains(status)) {
+                throw new IllegalStateException(
+                        "Stripe status for beneficiary " + fp + " must be one of " + ALLOWED_STATUSES);
+            }
+            String activatesAt = dest.activatesAt() == null ? "" : dest.activatesAt().trim();
+            if (!activatesAt.isBlank()) {
+                Instant.parse(activatesAt);
+            }
+            normalized.put(fp, new BeneficiaryDestination(
+                    supplierId, destId, dest.verified(), status, activatesAt));
+        }
+        return Collections.unmodifiableMap(normalized);
     }
 
     private static String encode(String value) {

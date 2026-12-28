@@ -31,6 +31,24 @@ public interface FinanceConnector {
             String coSignInput,
             String localCoSignature);
 
+    /**
+     * Supplier-bound execution entry point called by {@link DualRootEnforcer}
+     * so destination adapters can reject revoked, unverified, cooling-off, or
+     * cross-supplier beneficiary mappings before initiating any payout.
+     */
+    default GatewayModels.ExecutionOutcome executeBound(
+            String jti,
+            String idempotencyReference,
+            BigDecimal amount,
+            String currency,
+            String supplierId,
+            String beneficiaryFingerprint,
+            String coSignInput,
+            String localCoSignature) {
+        return execute(jti, idempotencyReference, amount, currency, beneficiaryFingerprint,
+                coSignInput, localCoSignature);
+    }
+
     String queryStatus(String executionReference);
 
     /**

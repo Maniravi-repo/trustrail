@@ -75,6 +75,14 @@ public class GatewayController {
         return enforcer.status();
     }
 
+    @PostMapping("/beneficiaries")
+    public GatewayModels.BeneficiaryState applyBeneficiaryUpdate(
+            @RequestHeader(value = "X-Revocation-Auth", required = false) String revocationToken,
+            @RequestBody GatewayModels.BeneficiaryStatusUpdateRequest request) {
+        requireRevocationAuth(revocationToken);
+        return enforcer.applyBeneficiaryUpdate(request);
+    }
+
     @PostMapping("/outbox/flush")
     public java.util.Map<String, Object> flushOutbox(
             @RequestHeader(value = "X-Gateway-Auth", required = false) String callerToken) {

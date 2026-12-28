@@ -237,18 +237,25 @@ class GatewayProductionStartupTest {
                 () -> startContext(envEphemeral, GatewaySigner.class)))
                 .contains("ephemeral"));
 
-        // 6. require-hardware-backed=true with software GatewaySigner MUST fail startup.
+        // 6. Software GatewaySigner MUST fail production startup EVEN when require-hardware-backed=false.
         KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         KeyPair other = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         String privB64 = Base64.getEncoder().encodeToString(kp.getPrivate().getEncoded());
         String pubB64 = Base64.getEncoder().encodeToString(kp.getPublic().getEncoded());
         String wrongPubB64 = Base64.getEncoder().encodeToString(other.getPublic().getEncoded());
 
-        Map<String, Object> softwareWithHsmReq = new HashMap<>(validProps);
-        softwareWithHsmReq.put("trustrail.gateway.signing.provider", "env");
+        Map<String, Object> softwareFlagFalse = new HashMap<>(validProps);
+        softwareFlagFalse.put("trustrail.gateway.signing.provider", "env");
+        softwareFlagFalse.put("trustrail.gateway.signing.require-hardware-backed", "false");
+        softwareFlagFalse.put("trustrail.gateway.local-signing-key-pkcs8-base64", privB64);
+        softwareFlagFalse.put("trustrail.gateway.local-signing-key-public-x509-base64", pubB64);
+        String swMsg = rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(softwareFlagFalse, GatewaySigner.class)));
+        assertTrue(swMsg.contains("hardware-backed"));
+        assertTrue(swMsg.contains("must not be 'env'"));
+
+        Map<String, Object> softwareWithHsmReq = new HashMap<>(softwareFlagFalse);
         softwareWithHsmReq.put("trustrail.gateway.signing.require-hardware-backed", "true");
-        softwareWithHsmReq.put("trustrail.gateway.local-signing-key-pkcs8-base64", privB64);
-        softwareWithHsmReq.put("trustrail.gateway.local-signing-key-public-x509-base64", pubB64);
         assertTrue(rootMessage(assertThrows(BeanCreationException.class,
                 () -> startContext(softwareWithHsmReq, GatewaySigner.class)))
                 .contains("hardware-backed"));

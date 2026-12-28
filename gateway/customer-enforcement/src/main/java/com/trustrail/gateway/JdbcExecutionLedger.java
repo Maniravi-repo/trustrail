@@ -197,6 +197,91 @@ public class JdbcExecutionLedger implements ExecutionLedger {
         return readAllEpochs("MANDATE");
     }
 
+    @Override
+    @Transactional
+    public void recordBeneficiaryState(String tenantId, GatewayModels.BeneficiaryState state) {
+        List<GatewayModels.BeneficiaryState> currentRows = jdbcTemplate.query("""
+                SELECT supplier_id, bank_account_id, account_fingerprint, account_version,
+                       status, updated_at_epoch_seconds
+                FROM gateway_beneficiary_state
+                WHERE tenant_id = ? AND bank_account_id = ?
+                FOR UPDATE
+                """, (rs, rowNum) -> new GatewayModels.BeneficiaryState(
+                rs.getString("supplier_id"),
+                rs.getString("bank_account_id"),
+                rs.getString("account_fingerprint"),
+                rs.getInt("account_version"),
+                rs.getString("status"),
+                rs.getLong("updated_at_epoch_seconds")), tenantId, state.bankAccountId());
+        if (!currentRows.isEmpty()) {
+            GatewayModels.BeneficiaryState existing = currentRows.getFirst();
+            if ("REVOKED".equals(existing.status()) && !"REVOKED".equals(state.status())) {
+                throw new IllegalStateException("Cannot revert a REVOKED beneficiary bank account");
+            }
+            if (state.accountVersion() < existing.accountVersion()) {
+                throw new IllegalStateException("Stale beneficiary accountVersion rejected (cannot roll back)");
+            }
+        }
+        jdbcTemplate.update("""
+                INSERT INTO gateway_beneficiary_state (
+                    tenant_id, bank_account_id, supplier_id, account_fingerprint,
+                    account_version, status, updated_at_epoch_seconds, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, now())
+                ON CONFLICT (tenant_id, bank_account_id) DO UPDATE SET
+                    supplier_id = EXCLUDED.supplier_id,
+                    account_fingerprint = EXCLUDED.account_fingerprint,
+                    account_version = EXCLUDED.account_version,
+                    status = EXCLUDED.status,
+                    updated_at_epoch_seconds = EXCLUDED.updated_at_epoch_seconds,
+                    synced_at = now()
+                WHERE EXCLUDED.account_version > gateway_beneficiary_state.account_version
+                   OR (EXCLUDED.account_version = gateway_beneficiary_state.account_version
+                       AND EXCLUDED.status = 'REVOKED'
+                       AND gateway_beneficiary_state.status <> 'REVOKED')
+                """,
+                tenantId, state.bankAccountId(), state.supplierId(), state.accountFingerprint(),
+                state.accountVersion(), state.status(), state.updatedAtEpochSeconds());
+    }
+
+    @Override
+    public Optional<GatewayModels.BeneficiaryState> findBeneficiaryState(String tenantId, String bankAccountId) {
+        List<GatewayModels.BeneficiaryState> rows = jdbcTemplate.query("""
+                SELECT supplier_id, bank_account_id, account_fingerprint, account_version,
+                       status, updated_at_epoch_seconds
+                FROM gateway_beneficiary_state
+                WHERE tenant_id = ? AND bank_account_id = ?
+                """, (rs, rowNum) -> new GatewayModels.BeneficiaryState(
+                rs.getString("supplier_id"),
+                rs.getString("bank_account_id"),
+                rs.getString("account_fingerprint"),
+                rs.getInt("account_version"),
+                rs.getString("status"),
+                rs.getLong("updated_at_epoch_seconds")), tenantId, bankAccountId);
+        return rows.stream().findFirst();
+    }
+
+    @Override
+    public Map<String, GatewayModels.BeneficiaryState> allBeneficiaryStates(String tenantId) {
+        Map<String, GatewayModels.BeneficiaryState> result = new LinkedHashMap<>();
+        jdbcTemplate.query("""
+                SELECT supplier_id, bank_account_id, account_fingerprint, account_version,
+                       status, updated_at_epoch_seconds
+                FROM gateway_beneficiary_state
+                WHERE tenant_id = ?
+                ORDER BY bank_account_id
+                """, rs -> {
+            GatewayModels.BeneficiaryState st = new GatewayModels.BeneficiaryState(
+                    rs.getString("supplier_id"),
+                    rs.getString("bank_account_id"),
+                    rs.getString("account_fingerprint"),
+                    rs.getInt("account_version"),
+                    rs.getString("status"),
+                    rs.getLong("updated_at_epoch_seconds"));
+            result.put(st.bankAccountId(), st);
+        }, tenantId);
+        return result;
+    }
+
     private Map<String, Long> readAllEpochs(String scopeType) {
         Map<String, Long> result = new LinkedHashMap<>();
         jdbcTemplate.query("""

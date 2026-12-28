@@ -41,10 +41,40 @@ public class SupplierAuditRepository {
         payload.put("supplierId", account.supplierId());
         payload.put("bankCountry", account.bankCountry());
         payload.put("currency", account.currency());
+        payload.put("accountVersion", account.accountVersion());
         payload.put("verificationStatus", account.verificationStatus());
         payload.put("verifiedBy", account.verifiedBy());
         payload.put("verifiedAt", account.verifiedAt());
+        payload.put("activatesAt", account.activatesAt());
         auditChainWriter.append(
                 tenantId, actorId, "SUPPLIER_BANK_ACCOUNT_VERIFIED", "SUPPLIER_BANK_ACCOUNT", account.id(), payload);
+    }
+
+    public void bankAccountChanged(
+            UUID tenantId, UUID actorId, String previousFingerprint, int previousVersion, BankAccountRecord updated) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("supplierId", updated.supplierId());
+        payload.put("previousFingerprint", previousFingerprint);
+        payload.put("previousAccountVersion", previousVersion);
+        payload.put("newFingerprint", updated.accountFingerprint());
+        payload.put("newAccountVersion", updated.accountVersion());
+        payload.put("bankCountry", updated.bankCountry());
+        payload.put("currency", updated.currency());
+        payload.put("verificationStatus", updated.verificationStatus());
+        auditChainWriter.append(
+                tenantId, actorId, "SUPPLIER_BANK_ACCOUNT_CHANGED", "SUPPLIER_BANK_ACCOUNT", updated.id(), payload);
+    }
+
+    public void bankAccountRevoked(
+            UUID tenantId, UUID actorId, int previousVersion, BankAccountRecord revoked, String reason) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("supplierId", revoked.supplierId());
+        payload.put("accountFingerprint", revoked.accountFingerprint());
+        payload.put("previousAccountVersion", previousVersion);
+        payload.put("newAccountVersion", revoked.accountVersion());
+        payload.put("status", revoked.status());
+        payload.put("reason", reason);
+        auditChainWriter.append(
+                tenantId, actorId, "SUPPLIER_BANK_ACCOUNT_REVOKED", "SUPPLIER_BANK_ACCOUNT", revoked.id(), payload);
     }
 }

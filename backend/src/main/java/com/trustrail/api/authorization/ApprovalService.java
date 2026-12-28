@@ -35,7 +35,7 @@ public class ApprovalService {
     private final AuthorizationDecisionRepository decisionRepository;
     private final MandateRepository mandateRepository;
     private final WebAuthnService webAuthnService;
-    private final DecisionSigner signingService;
+    private final TenantDecisionSignerResolver signerResolver;
     private final AuthorizationDecisionService authorizationDecisionService;
     private final AuditChainWriter auditChainWriter;
     private final TenantContext tenantContext;
@@ -51,11 +51,27 @@ public class ApprovalService {
             AuditChainWriter auditChainWriter,
             TenantContext tenantContext,
             ObjectMapper objectMapper) {
+        this(approvalRepository, decisionRepository, mandateRepository, webAuthnService,
+                TenantDecisionSignerResolver.single(signingService),
+                authorizationDecisionService, auditChainWriter, tenantContext, objectMapper);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ApprovalService(
+            ApprovalWorkflowRepository approvalRepository,
+            AuthorizationDecisionRepository decisionRepository,
+            MandateRepository mandateRepository,
+            WebAuthnService webAuthnService,
+            TenantDecisionSignerResolver signerResolver,
+            AuthorizationDecisionService authorizationDecisionService,
+            AuditChainWriter auditChainWriter,
+            TenantContext tenantContext,
+            ObjectMapper objectMapper) {
         this.approvalRepository = approvalRepository;
         this.decisionRepository = decisionRepository;
         this.mandateRepository = mandateRepository;
         this.webAuthnService = webAuthnService;
-        this.signingService = signingService;
+        this.signerResolver = signerResolver;
         this.authorizationDecisionService = authorizationDecisionService;
         this.auditChainWriter = auditChainWriter;
         this.tenantContext = tenantContext;
@@ -288,10 +304,11 @@ public class ApprovalService {
         payload.put("approvalId", approval.id());
         payload.put("credentialId", verified.credentialId());
         String payloadJson = json(payload);
+        DecisionSigner tenantSigner = signerResolver.resolveForTenant(actor.tenantId());
         decisionRepository.insertReceipt(actor.tenantId(), receiptId, approval.authorizationRequestId(),
                 decision, approval.transactionHash(), mandateHash, policyVersion, payloadJson,
-                signingService.sign(payloadJson.getBytes(StandardCharsets.UTF_8)),
-                signingService.keyId(), issuedAt, expiresAt);
+                tenantSigner.sign(payloadJson.getBytes(StandardCharsets.UTF_8)),
+                tenantSigner.keyId(), issuedAt, expiresAt);
         return expiresAt;
     }
 

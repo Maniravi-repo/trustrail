@@ -16,6 +16,7 @@ import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.util.Base64;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -37,7 +38,7 @@ class StripeFinanceConnectorTest {
     Path tempDir;
 
     @Test
-    void enforcesStripePayoutsContractCoSignatureIdempotencyAndFailSafeStatuses() throws Exception {
+    void enforcesStripeConnectTransferAndPayoutDestinationBindingAndFailSafeStatuses() throws Exception {
         KeyPair pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         String pubB64 = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
         String input = "TRUSTRAIL:STRIPE:TEST";
@@ -46,13 +47,37 @@ class StripeFinanceConnectorTest {
         s.update(input.getBytes(StandardCharsets.UTF_8));
         String validSig = Base64.getUrlEncoder().withoutPadding().encodeToString(s.sign());
 
+        Map<String, StripeFinanceConnector.BeneficiaryDestination> connectMap = Map.of(
+                "fp-1", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_supplier_001", true, "ACTIVE", "2020-01-01T00:00:00Z"),
+                "fp-revoked", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_revoked_001", true, "REVOKED", ""),
+                "fp-unverified", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_unverified_001", false, "ACTIVE", ""),
+                "fp-cooling", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "acct_cooling_001", true, "ACTIVE", "2099-01-01T00:00:00Z"));
+        Map<String, StripeFinanceConnector.BeneficiaryDestination> payoutMap = Map.of(
+                "fp-bank", new StripeFinanceConnector.BeneficiaryDestination(
+                        "sup-bank", "ba_verified_001", true, "ACTIVE", "2020-01-01T00:00:00Z"));
+
         ObjectMapper om = new ObjectMapper();
         assertThrows(IllegalStateException.class, () -> new StripeFinanceConnector(
-                om, pubB64, "https://api.stripe.com", "sk_live_danger", false, null));
+                om, pubB64, "https://api.stripe.com", "sk_live_danger", false,
+                StripeFinanceConnector.Rail.CONNECT_TRANSFER, connectMap, null));
         assertThrows(IllegalStateException.class, () -> new StripeFinanceConnector(
-                om, pubB64, "https://api.stripe.com", "", false, null));
+                om, pubB64, "https://api.stripe.com", "", false,
+                StripeFinanceConnector.Rail.CONNECT_TRANSFER, connectMap, null));
         assertThrows(IllegalArgumentException.class, () -> new StripeFinanceConnector(
-                om, pubB64, "http://api.stripe.com", "sk_test_123", false, null));
+                om, pubB64, "http://api.stripe.com", "sk_test_123", false,
+                StripeFinanceConnector.Rail.CONNECT_TRANSFER, connectMap, null));
+        // Wrong destination prefix for rail MUST fail closed at startup.
+        assertThrows(IllegalStateException.class, () -> new StripeFinanceConnector(
+                om, pubB64, "https://api.stripe.com", "sk_test_123", false,
+                StripeFinanceConnector.Rail.CONNECT_TRANSFER, payoutMap, null));
+        assertThrows(IllegalStateException.class, () -> new StripeFinanceConnector(
+                om, pubB64, "https://api.stripe.com", "sk_test_123", false,
+                StripeFinanceConnector.Rail.PAYOUT, connectMap, null));
+        assertThrows(IllegalStateException.class, () -> StripeFinanceConnector.Rail.parse("wire"));
 
         Path caKs = tempDir.resolve("ca.p12");
         Path caCert = tempDir.resolve("ca.cer");
@@ -66,71 +91,109 @@ class StripeFinanceConnectorTest {
         AtomicInteger postHits = new AtomicInteger();
         AtomicInteger redirectHits = new AtomicInteger();
         AtomicInteger postStatus = new AtomicInteger(200);
-        AtomicReference<String> postBody = new AtomicReference<>("{\"id\":\"po_123\",\"status\":\"paid\"}");
+        AtomicReference<String> lastPath = new AtomicReference<>();
+        AtomicReference<String> postBody = new AtomicReference<>("{\"id\":\"tr_123\",\"reversed\":false}");
         AtomicReference<String> lastAuth = new AtomicReference<>();
         AtomicReference<String> lastIdem = new AtomicReference<>();
         AtomicReference<String> lastForm = new AtomicReference<>();
-        AtomicReference<String> queryBody = new AtomicReference<>("{\"id\":\"po_123\",\"status\":\"paid\"}");
+        AtomicReference<String> queryBody = new AtomicReference<>("{\"id\":\"tr_123\",\"reversed\":false}");
 
         HttpsServer server = startServer(serverKs, trustStore, postHits, redirectHits,
-                postStatus, postBody, lastAuth, lastIdem, lastForm, queryBody);
+                postStatus, lastPath, postBody, lastAuth, lastIdem, lastForm, queryBody);
         try {
             SSLContext clientSsl = trustOnlyContext(trustStore);
             String baseUrl = "https://127.0.0.1:" + server.getAddress().getPort();
-            StripeFinanceConnector connector = new StripeFinanceConnector(
-                    om, pubB64, baseUrl, "sk_test_sandbox_2026", false, clientSsl);
-            assertFalse(connector.isSimulated());
 
-            // 1. Valid co-signature sends exact minor units, bearer token, and Idempotency-Key.
-            GatewayModels.ExecutionOutcome paid = connector.execute(
+            // --- Part A: CONNECT_TRANSFER (third-party vendor payout) ---
+            StripeFinanceConnector transfer = new StripeFinanceConnector(
+                    om, pubB64, baseUrl, "sk_test_sandbox_2026", false,
+                    StripeFinanceConnector.Rail.CONNECT_TRANSFER, connectMap, clientSsl);
+            assertFalse(transfer.isSimulated());
+
+            GatewayModels.ExecutionOutcome transferred = transfer.execute(
                     "jti-1", "TR-1", new BigDecimal("123.45"), "USD", "fp-1", input, validSig);
-            assertEquals("SUCCEEDED", paid.status());
-            assertEquals("po_123", paid.executionReference());
+            assertEquals("SUCCEEDED", transferred.status());
+            assertEquals("tr_123", transferred.executionReference());
+            assertEquals("/v1/transfers", lastPath.get());
             assertEquals("Bearer sk_test_sandbox_2026", lastAuth.get());
             assertEquals("TR-1", lastIdem.get());
             assertTrue(lastForm.get().contains("amount=12345"));
             assertTrue(lastForm.get().contains("currency=usd"));
+            assertTrue(lastForm.get().contains("destination=acct_supplier_001"));
+            assertTrue(lastForm.get().contains("transfer_group=TR-1"));
             assertTrue(lastForm.get().contains("metadata[trustrail_jti]=jti-1"));
 
-            // 2. Forged co-signature blocked locally with ZERO HTTP calls.
-            assertThrows(SecurityException.class, () -> connector.execute(
+            // Unmapped, cross-supplier, revoked, unverified, and cooling-off beneficiaries blocked with ZERO HTTP calls.
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-u", "TR-u", new BigDecimal("10.00"), "USD", "sup-1", "fp-unknown", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-sup", "TR-sup", new BigDecimal("10.00"), "USD", "sup-OTHER", "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-rev", "TR-rev", new BigDecimal("10.00"), "USD", "sup-1", "fp-revoked", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-unv", "TR-unv", new BigDecimal("10.00"), "USD", "sup-1", "fp-unverified", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-cool", "TR-cool", new BigDecimal("10.00"), "USD", "sup-1", "fp-cooling", input, validSig));
+            assertEquals(1, postHits.get());
+
+            // Forged co-signature blocked with ZERO HTTP calls.
+            assertThrows(SecurityException.class, () -> transfer.execute(
                     "jti-bad", "TR-bad", new BigDecimal("10.00"), "USD", "fp-1", input, "forged"));
             assertEquals(1, postHits.get());
 
-            // 3. Sub-cent precision rejected locally with ZERO HTTP calls.
-            assertEquals("FAILED", connector.execute(
-                    "jti-sub", "TR-sub", new BigDecimal("10.123"), "USD", "fp-1", input, validSig).status());
-            assertEquals(1, postHits.get());
+            // Reversed transfer -> FAILED; malformed -> UNKNOWN.
+            postBody.set("{\"id\":\"tr_rev\",\"reversed\":true}");
+            assertEquals("FAILED", transfer.execute(
+                    "jti-rev", "TR-rev", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+            postBody.set("{\"id\":\"po_wrong_prefix\"}");
+            assertEquals("UNKNOWN", transfer.execute(
+                    "jti-badid", "TR-badid", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
 
-            // 4. pending / in_transit -> UNKNOWN; failed / canceled -> FAILED.
+            // --- Part B: PAYOUT (explicit verified external bank account ba_...) ---
+            StripeFinanceConnector payout = new StripeFinanceConnector(
+                    om, pubB64, baseUrl, "sk_test_sandbox_2026", false,
+                    StripeFinanceConnector.Rail.PAYOUT, payoutMap, clientSsl);
+            postBody.set("{\"id\":\"po_123\",\"status\":\"paid\"}");
+            GatewayModels.ExecutionOutcome paid = payout.execute(
+                    "jti-po", "TR-po", new BigDecimal("50.00"), "USD", "fp-bank", input, validSig);
+            assertEquals("SUCCEEDED", paid.status());
+            assertEquals("/v1/payouts", lastPath.get());
+            assertTrue(lastForm.get().contains("destination=ba_verified_001"));
+
             postBody.set("{\"id\":\"po_p\",\"status\":\"pending\"}");
-            assertEquals("UNKNOWN", connector.execute(
-                    "jti-p", "TR-p", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+            assertEquals("UNKNOWN", payout.execute(
+                    "jti-p", "TR-p", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
             postBody.set("{\"id\":\"po_t\",\"status\":\"in_transit\"}");
-            assertEquals("UNKNOWN", connector.execute(
-                    "jti-t", "TR-t", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+            assertEquals("UNKNOWN", payout.execute(
+                    "jti-t", "TR-t", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
             postBody.set("{\"id\":\"po_f\",\"status\":\"failed\"}");
-            assertEquals("FAILED", connector.execute(
-                    "jti-f", "TR-f", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+            assertEquals("FAILED", payout.execute(
+                    "jti-f", "TR-f", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
 
-            // 5. 422 -> FAILED; 409 / 429 / 500 / 302 -> UNKNOWN (no redirect followed).
+            // Sub-cent precision rejected locally.
+            int hitsBefore = postHits.get();
+            assertEquals("FAILED", payout.execute(
+                    "jti-sub", "TR-sub", new BigDecimal("10.123"), "USD", "fp-bank", input, validSig).status());
+            assertEquals(hitsBefore, postHits.get());
+
+            // 422 -> FAILED; 409 / 429 / 500 / 302 -> UNKNOWN (no redirect followed).
             postStatus.set(422);
-            assertEquals("FAILED", connector.execute(
-                    "jti-422", "TR-422", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+            assertEquals("FAILED", payout.execute(
+                    "jti-422", "TR-422", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
             for (int amb : new int[] { 409, 429, 500, 302 }) {
                 postStatus.set(amb);
-                assertEquals("UNKNOWN", connector.execute(
-                        "jti-" + amb, "TR-" + amb, new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+                assertEquals("UNKNOWN", payout.execute(
+                        "jti-" + amb, "TR-" + amb, new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
             }
             assertEquals(0, redirectHits.get());
 
-            // 6. queryStatus mapping.
-            queryBody.set("{\"id\":\"po_123\",\"status\":\"paid\"}");
-            assertEquals("SUCCEEDED", connector.queryStatus("po_123"));
+            // queryStatus on both rails.
             queryBody.set("{\"id\":\"po_123\",\"status\":\"canceled\"}");
-            assertEquals("FAILED", connector.queryStatus("po_123"));
-            queryBody.set("{\"id\":\"po_123\",\"status\":\"in_transit\"}");
-            assertEquals("UNKNOWN", connector.queryStatus("po_123"));
+            assertEquals("FAILED", payout.queryStatus("po_123"));
+            queryBody.set("{\"id\":\"tr_123\",\"reversed\":false}");
+            assertEquals("SUCCEEDED", transfer.queryStatus("tr_123"));
+            queryBody.set("{\"id\":\"tr_123\",\"reversed\":true}");
+            assertEquals("FAILED", transfer.queryStatus("tr_123"));
         } finally {
             server.stop(0);
         }
@@ -138,7 +201,7 @@ class StripeFinanceConnectorTest {
 
     private static HttpsServer startServer(
             Path serverKs, Path trustStore, AtomicInteger postHits, AtomicInteger redirectHits,
-            AtomicInteger postStatus, AtomicReference<String> postBody,
+            AtomicInteger postStatus, AtomicReference<String> lastPath, AtomicReference<String> postBody,
             AtomicReference<String> lastAuth, AtomicReference<String> lastIdem,
             AtomicReference<String> lastForm, AtomicReference<String> queryBody) throws Exception {
         KeyStore ks = KeyStore.getInstance("PKCS12");
@@ -155,32 +218,35 @@ class StripeFinanceConnectorTest {
         HttpsServer server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         int port = server.getAddress().getPort();
         server.setHttpsConfigurator(new HttpsConfigurator(ssl));
-        server.createContext("/v1/payouts", exchange -> {
-            if ("GET".equals(exchange.getRequestMethod())) {
-                byte[] out = queryBody.get().getBytes(StandardCharsets.UTF_8);
+        for (String ctx : new String[] { "/v1/payouts", "/v1/transfers" }) {
+            server.createContext(ctx, exchange -> {
+                if ("GET".equals(exchange.getRequestMethod())) {
+                    byte[] out = queryBody.get().getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().add("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(200, out.length);
+                    exchange.getResponseBody().write(out);
+                    exchange.close();
+                    return;
+                }
+                postHits.incrementAndGet();
+                lastPath.set(exchange.getRequestURI().getPath());
+                lastAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+                lastIdem.set(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+                lastForm.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                int code = postStatus.get();
+                if (code == 302) {
+                    exchange.getResponseHeaders().add("Location", "https://127.0.0.1:" + port + "/steal");
+                    exchange.sendResponseHeaders(302, -1);
+                    exchange.close();
+                    return;
+                }
+                byte[] out = postBody.get().getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, out.length);
+                exchange.sendResponseHeaders(code, out.length);
                 exchange.getResponseBody().write(out);
                 exchange.close();
-                return;
-            }
-            postHits.incrementAndGet();
-            lastAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
-            lastIdem.set(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
-            lastForm.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-            int code = postStatus.get();
-            if (code == 302) {
-                exchange.getResponseHeaders().add("Location", "https://127.0.0.1:" + port + "/steal");
-                exchange.sendResponseHeaders(302, -1);
-                exchange.close();
-                return;
-            }
-            byte[] out = postBody.get().getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().add("Content-Type", "application/json");
-            exchange.sendResponseHeaders(code, out.length);
-            exchange.getResponseBody().write(out);
-            exchange.close();
-        });
+            });
+        }
         server.createContext("/steal", exchange -> {
             redirectHits.incrementAndGet();
             exchange.sendResponseHeaders(200, -1);

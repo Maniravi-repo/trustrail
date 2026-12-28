@@ -44,7 +44,7 @@ public class AuthorizationDecisionService {
     private final PolicyEvaluator policyEvaluator;
     private final AgentAssertionVerifier agentAssertionVerifier;
     private final TenantContext tenantContext;
-    private final DecisionSigner signingService;
+    private final TenantDecisionSignerResolver signerResolver;
     private final AuditChainWriter auditChainWriter;
     private final ObjectMapper objectMapper;
     private final String tokenIssuer;
@@ -59,6 +59,23 @@ public class AuthorizationDecisionService {
             DecisionSigner signingService,
             AuditChainWriter auditChainWriter,
             ObjectMapper objectMapper,
+            String tokenIssuer) {
+        this(repository, mandateRepository, policySetRepository, policyEvaluator, agentAssertionVerifier,
+                tenantContext, TenantDecisionSignerResolver.single(signingService),
+                auditChainWriter, objectMapper, tokenIssuer);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AuthorizationDecisionService(
+            AuthorizationDecisionRepository repository,
+            MandateRepository mandateRepository,
+            PolicySetRepository policySetRepository,
+            PolicyEvaluator policyEvaluator,
+            AgentAssertionVerifier agentAssertionVerifier,
+            TenantContext tenantContext,
+            TenantDecisionSignerResolver signerResolver,
+            AuditChainWriter auditChainWriter,
+            ObjectMapper objectMapper,
             @Value("${trustrail.authorization.token-issuer:trustrail-local}") String tokenIssuer) {
         this.repository = repository;
         this.mandateRepository = mandateRepository;
@@ -66,7 +83,7 @@ public class AuthorizationDecisionService {
         this.policyEvaluator = policyEvaluator;
         this.agentAssertionVerifier = agentAssertionVerifier;
         this.tenantContext = tenantContext;
-        this.signingService = signingService;
+        this.signerResolver = signerResolver;
         this.auditChainWriter = auditChainWriter;
         this.objectMapper = objectMapper;
         this.tokenIssuer = tokenIssuer;
@@ -196,10 +213,11 @@ public class AuthorizationDecisionService {
         receiptPayload.put("issuedAt", issuedAt);
         receiptPayload.put("expiresAt", expiresAt);
         String receiptPayloadJson = json(receiptPayload);
-        String receiptSignature = signingService.sign(receiptPayloadJson.getBytes(StandardCharsets.UTF_8));
+        DecisionSigner tenantSigner = signerResolver.resolveForTenant(actor.tenantId());
+        String receiptSignature = tenantSigner.sign(receiptPayloadJson.getBytes(StandardCharsets.UTF_8));
         repository.insertReceipt(actor.tenantId(), receiptId, decisionId, decision, transactionHash,
                 mandateHash, evaluation.policyVersion(), receiptPayloadJson, receiptSignature,
-                signingService.keyId(), issuedAt, expiresAt);
+                tenantSigner.keyId(), issuedAt, expiresAt);
 
         if ("ALLOW".equals(decision)) {
             repository.insertToken(actor.tenantId(), decisionId, hash(decisionId.toString()), transactionHash,
@@ -224,7 +242,8 @@ public class AuthorizationDecisionService {
     }
 
     public boolean canReissueToken(AuthorizationDecisionRepository.StoredDecision stored) {
-        return "ALLOW".equals(stored.decision()) && signingService.keyId().equals(stored.keyId());
+        DecisionSigner tenantSigner = signerResolver.resolveForTenant(stored.tenantId());
+        return "ALLOW".equals(stored.decision()) && tenantSigner.keyId().equals(stored.keyId());
     }
 
     public String tokenIssuer() {
@@ -241,14 +260,15 @@ public class AuthorizationDecisionService {
     }
 
     public String expectedToken(AuthorizationDecisionRepository.StoredDecision stored) {
-        if (!signingService.keyId().equals(stored.keyId())) {
+        DecisionSigner tenantSigner = signerResolver.resolveForTenant(stored.tenantId());
+        if (!tenantSigner.keyId().equals(stored.keyId())) {
             throw new IllegalStateException(
                     "Cannot re-sign authorization token with a different active key ID");
         }
         Map<String, Object> header = new LinkedHashMap<>();
         header.put("alg", "EdDSA");
         header.put("typ", "JWT");
-        header.put("kid", signingService.keyId());
+        header.put("kid", tenantSigner.keyId());
         Map<String, Object> claims = new LinkedHashMap<>();
         claims.put("iss", tokenIssuer);
         claims.put("aud", stored.integrationId());
@@ -276,7 +296,7 @@ public class AuthorizationDecisionService {
         String encodedHeader = base64(json(header).getBytes(StandardCharsets.UTF_8));
         String encodedClaims = base64(json(claims).getBytes(StandardCharsets.UTF_8));
         String signingInput = encodedHeader + "." + encodedClaims;
-        return signingInput + "." + signingService.sign(signingInput.getBytes(StandardCharsets.US_ASCII));
+        return signingInput + "." + tenantSigner.sign(signingInput.getBytes(StandardCharsets.US_ASCII));
     }
 
     private Map<String, Object> boundTransactionEnvelope(

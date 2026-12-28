@@ -1214,6 +1214,105 @@ class TrustRailAcceptanceIntegrationTest {
                 mandateId, expiredMandateId);
     }
 
+    @Test
+    void beneficiaryChangeAndRevocationBlockPreviouslyAuthorizedPaymentsAndAuditEveryTransition() {
+        SupplierPassportService supplierService = new SupplierPassportService(
+                new SupplierRepository(appJdbc), new SupplierAuditRepository(auditChainWriter),
+                tenantContext, 86_400);
+
+        // 1. Add and verify a fresh supplier bank account (maker-checker + cooling-off).
+        com.trustrail.api.supplier.BankAccountResponse added = inTx(() -> supplierService.addBankAccount(
+                fixture.principal, fixture.supplierId,
+                new com.trustrail.api.supplier.BankAccountCreateRequest(
+                        "fp-lifecycle-v1", "****1111", "US", "USD", "ev-life-1")));
+        assertEquals("PENDING", added.verificationStatus());
+        assertEquals(1, added.accountVersion());
+
+        // Self-verification MUST fail.
+        assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class,
+                () -> inTx(() -> supplierService.verifyBankAccount(fixture.principal, added.id()))).getStatusCode());
+
+        // Second user verifies; clear cooling-off for decision issuance.
+        com.trustrail.api.supplier.BankAccountResponse verified = inTx(
+                () -> supplierService.verifyBankAccount(fixture.approver, added.id()));
+        assertEquals("VERIFIED", verified.verificationStatus());
+        adminJdbc.update("UPDATE supplier_bank_accounts SET activates_at = now() - interval '1 minute' WHERE id = ?",
+                added.id());
+
+        // 2. Authorize payment against v1, then CHANGE bank account BEFORE consume.
+        AuthorizationDecisionResponse authBeforeChange = inTx(() -> decisionService.evaluate(
+                fixture.principal, "idem-benef-change-1",
+                paymentRequest(fixture.agentId, fixture.mandateId, fixture.supplierId,
+                        added.id(), new BigDecimal("100.00"), "INV-BEN-CHANGE-1")));
+        assertEquals("ALLOW", authBeforeChange.decision());
+
+        com.trustrail.api.supplier.BankAccountResponse changed = inTx(() -> supplierService.changeBankAccount(
+                fixture.principal, added.id(),
+                new com.trustrail.api.supplier.BankAccountChangeRequest(
+                        "fp-lifecycle-v2", "****2222", "US", "USD", "ev-life-2")));
+        assertEquals("PENDING", changed.verificationStatus());
+        assertEquals(2, changed.accountVersion());
+        assertNull(changed.verifiedBy());
+        assertNull(changed.activatesAt());
+
+        // Previously authorized token MUST be rejected at consume time (409).
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> inTx(() -> consumeService.consume(
+                        fixture.integration, "idem-ben-consume-changed",
+                        new ConsumeRequest(authBeforeChange.authorizationToken(),
+                                authBeforeChange.transactionHash(), fixture.integration.clientId())))).getStatusCode());
+
+        // Self-verify by changer MUST fail (403); approver re-verifies; cooling-off blocks immediate use.
+        assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class,
+                () -> inTx(() -> supplierService.verifyBankAccount(fixture.principal, added.id()))).getStatusCode());
+        com.trustrail.api.supplier.BankAccountResponse reVerified = inTx(
+                () -> supplierService.verifyBankAccount(fixture.approver, added.id()));
+        assertEquals("VERIFIED", reVerified.verificationStatus());
+        assertTrue(reVerified.activatesAt().isAfter(Instant.now()));
+        adminJdbc.update("UPDATE supplier_bank_accounts SET activates_at = now() - interval '1 minute' WHERE id = ?",
+                added.id());
+
+        // 3. Authorize payment against v2, then REVOKE bank account BEFORE consume.
+        AuthorizationDecisionResponse authBeforeRevoke = inTx(() -> decisionService.evaluate(
+                fixture.principal, "idem-benef-revoke-1",
+                paymentRequest(fixture.agentId, fixture.mandateId, fixture.supplierId,
+                        added.id(), new BigDecimal("100.00"), "INV-BEN-REVOKE-1")));
+        assertEquals("ALLOW", authBeforeRevoke.decision());
+
+        com.trustrail.api.supplier.BankAccountResponse revoked = inTx(() -> supplierService.revokeBankAccount(
+                fixture.approver, added.id(),
+                new com.trustrail.api.supplier.BankAccountRevokeRequest("Suspected account takeover")));
+        assertEquals("REVOKED", revoked.status());
+        assertEquals(3, revoked.accountVersion());
+
+        // Previously authorized token MUST be rejected at consume time (409).
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> inTx(() -> consumeService.consume(
+                        fixture.integration, "idem-ben-consume-revoked",
+                        new ConsumeRequest(authBeforeRevoke.authorizationToken(),
+                                authBeforeRevoke.transactionHash(), fixture.integration.clientId())))).getStatusCode());
+
+        // Modifying or re-verifying a revoked account MUST fail (409).
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> inTx(() -> supplierService.verifyBankAccount(fixture.approver, added.id()))).getStatusCode());
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> inTx(() -> supplierService.changeBankAccount(
+                        fixture.principal, added.id(),
+                        new com.trustrail.api.supplier.BankAccountChangeRequest(
+                                "fp-lifecycle-v3", "****3333", "US", "USD", "ev-life-3")))).getStatusCode());
+
+        // 4. Every mapping lifecycle change MUST be recorded in the audit chain.
+        List<String> eventTypes = adminJdbc.queryForList("""
+                SELECT event_type FROM audit_events
+                WHERE tenant_id = ? AND resource_id = ?
+                ORDER BY chain_seq ASC
+                """, String.class, fixture.tenantA, added.id());
+        assertTrue(eventTypes.contains("SUPPLIER_BANK_ACCOUNT_ADDED"));
+        assertTrue(eventTypes.contains("SUPPLIER_BANK_ACCOUNT_VERIFIED"));
+        assertTrue(eventTypes.contains("SUPPLIER_BANK_ACCOUNT_CHANGED"));
+        assertTrue(eventTypes.contains("SUPPLIER_BANK_ACCOUNT_REVOKED"));
+    }
+
     private static DecisionSigningService generateSigner(String keyId) {
         try {
             KeyPair pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();

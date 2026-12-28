@@ -160,13 +160,13 @@ public class GatewayProductionConfigValidator {
                     && cloudPublicKey.trim().equals(signingProvider.publicKeyX509Base64().trim())) {
                 v.add("Gateway co-signing key must differ from TrustRail Cloud decision signing key (dual-root separation)");
             }
-            if (requireHardwareBackedSigning) {
-                if ("env".equalsIgnoreCase(signingProviderType == null ? "" : signingProviderType.trim())) {
-                    v.add("trustrail.gateway.signing.provider must not be 'env' when require-hardware-backed=true");
-                }
-                if (!signingProvider.isHardwareBacked()) {
-                    v.add("GatewaySigningProvider must be hardware-backed (HSM/KMS) when require-hardware-backed=true");
-                }
+            String normalizedProvider = signingProviderType == null ? "" : signingProviderType.trim();
+            if ("env".equalsIgnoreCase(normalizedProvider)) {
+                v.add("trustrail.gateway.signing.provider must not be 'env' in production (hardware-backed KMS/HSM mandatory)");
+            }
+            if (!signingProvider.isHardwareBacked()) {
+                v.add("GatewaySigningProvider must be hardware-backed (HSM/KMS) in production"
+                        + (requireHardwareBackedSigning ? " (require-hardware-backed=true)" : ""));
             }
         }
         if (cloudBaseUrl == null || !cloudBaseUrl.trim().toLowerCase(Locale.ROOT).startsWith("https://")) {

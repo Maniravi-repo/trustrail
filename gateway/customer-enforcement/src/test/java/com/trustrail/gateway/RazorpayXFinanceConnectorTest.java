@@ -15,6 +15,7 @@ import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.util.Base64;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -37,7 +38,7 @@ class RazorpayXFinanceConnectorTest {
     Path tempDir;
 
     @Test
-    void enforcesRazorpayXPayoutsContractCoSignatureIdempotencyAndFailSafeStatuses() throws Exception {
+    void enforcesRazorpayXPayoutsContractBeneficiaryBindingCoSignatureAndFailSafeStatuses() throws Exception {
         KeyPair pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         String pubB64 = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
         String input = "TRUSTRAIL:RAZORPAYX:TEST";
@@ -46,17 +47,36 @@ class RazorpayXFinanceConnectorTest {
         s.update(input.getBytes(StandardCharsets.UTF_8));
         String validSig = Base64.getUrlEncoder().withoutPadding().encodeToString(s.sign());
 
+        Map<String, RazorpayXFinanceConnector.BeneficiaryDestination> validMap = Map.of(
+                "fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_verified_supplier_1", "NEFT", "vendor bill", true, "ACTIVE", "2020-01-01T00:00:00Z"),
+                "fp-revoked", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_revoked_1", "NEFT", "vendor bill", true, "REVOKED", ""),
+                "fp-unverified", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_unverified_1", "NEFT", "vendor bill", false, "ACTIVE", ""),
+                "fp-cooling", new RazorpayXFinanceConnector.BeneficiaryDestination(
+                        "sup-1", "fa_cooling_1", "NEFT", "vendor bill", true, "ACTIVE", "2099-01-01T00:00:00Z"));
+
         ObjectMapper om = new ObjectMapper();
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
-                om, pubB64, "https://api.razorpay.com", "rzp_live_danger", "secret", "src-acct-test", false, null));
+                om, pubB64, "https://api.razorpay.com", "rzp_live_danger", "secret", "src-acct-test", false, validMap, null));
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
-                om, pubB64, "https://api.razorpay.com", "", "secret", "src-acct-test", false, null));
+                om, pubB64, "https://api.razorpay.com", "", "secret", "src-acct-test", false, validMap, null));
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
-                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "", "src-acct-test", false, null));
+                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "", "src-acct-test", false, validMap, null));
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
-                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "", false, null));
+                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "", false, validMap, null));
         assertThrows(IllegalArgumentException.class, () -> new RazorpayXFinanceConnector(
-                om, pubB64, "http://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false, null));
+                om, pubB64, "http://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false, validMap, null));
+        // Empty map, wrong fund account prefix, and invalid mode MUST fail closed at startup.
+        assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
+                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false, Map.of(), null));
+        assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
+                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false,
+                Map.of("fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("bad_id", "NEFT", "payout")), null));
+        assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
+                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false,
+                Map.of("fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("fa_123", "SWIFT", "payout")), null));
 
         Path caKs = tempDir.resolve("ca.p12");
         Path caCert = tempDir.resolve("ca.cer");
@@ -83,13 +103,13 @@ class RazorpayXFinanceConnectorTest {
             String baseUrl = "https://127.0.0.1:" + server.getAddress().getPort();
             RazorpayXFinanceConnector connector = new RazorpayXFinanceConnector(
                     om, pubB64, baseUrl, "rzp_test_sandbox_2026", "test_secret_2026",
-                    "src-acct-sandbox", false, clientSsl);
+                    "src-acct-sandbox", false, validMap, clientSsl);
             assertFalse(connector.isSimulated());
 
             String expectedBasic = "Basic " + Base64.getEncoder()
                     .encodeToString("rzp_test_sandbox_2026:test_secret_2026".getBytes(StandardCharsets.UTF_8));
 
-            // 1. Valid co-signature sends Basic auth, X-Payout-Idempotency, exact paise minor units, and notes.
+            // 1. Valid co-signature + verified beneficiary sends fund_account_id, mode, purpose, queue_if_low_balance=false.
             GatewayModels.ExecutionOutcome processed = connector.execute(
                     "jti-1", "TR-1", new BigDecimal("123.45"), "INR", "fp-1", input, validSig);
             assertEquals("SUCCEEDED", processed.status());
@@ -98,23 +118,40 @@ class RazorpayXFinanceConnectorTest {
             assertEquals("TR-1", lastIdem.get());
             JsonNode sent = om.readTree(lastJson.get());
             assertEquals("src-acct-sandbox", sent.path("account_number").asText());
+            assertEquals("fa_verified_supplier_1", sent.path("fund_account_id").asText());
+            assertEquals("NEFT", sent.path("mode").asText());
+            assertEquals("vendor bill", sent.path("purpose").asText());
+            assertFalse(sent.path("queue_if_low_balance").asBoolean(true));
             assertEquals(12345L, sent.path("amount").asLong());
             assertEquals("INR", sent.path("currency").asText());
             assertEquals("TR-1", sent.path("reference_id").asText());
             assertEquals("jti-1", sent.path("notes").path("trustrail_jti").asText());
             assertEquals("fp-1", sent.path("notes").path("beneficiary_fingerprint").asText());
 
-            // 2. Forged co-signature blocked locally with ZERO HTTP calls.
+            // 2. Unmapped, cross-supplier, revoked, unverified, and cooling-off beneficiaries blocked with ZERO HTTP calls.
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-unmapped", "TR-unmapped", new BigDecimal("10.00"), "INR", "sup-1", "fp-unknown", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-cross-sup", "TR-cross-sup", new BigDecimal("10.00"), "INR", "sup-OTHER", "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-revoked", "TR-revoked", new BigDecimal("10.00"), "INR", "sup-1", "fp-revoked", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-unverified", "TR-unverified", new BigDecimal("10.00"), "INR", "sup-1", "fp-unverified", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-cooling", "TR-cooling", new BigDecimal("10.00"), "INR", "sup-1", "fp-cooling", input, validSig));
+            assertEquals(1, postHits.get());
+
+            // 3. Forged co-signature blocked locally with ZERO HTTP calls.
             assertThrows(SecurityException.class, () -> connector.execute(
                     "jti-bad", "TR-bad", new BigDecimal("10.00"), "INR", "fp-1", input, "forged"));
             assertEquals(1, postHits.get());
 
-            // 3. Sub-paise precision rejected locally with ZERO HTTP calls.
+            // 4. Sub-paise precision rejected locally with ZERO HTTP calls.
             assertEquals("FAILED", connector.execute(
                     "jti-sub", "TR-sub", new BigDecimal("10.123"), "INR", "fp-1", input, validSig).status());
             assertEquals(1, postHits.get());
 
-            // 4. queued / pending / processing / malformed -> UNKNOWN; rejected / cancelled / reversed -> FAILED.
+            // 5. queued / pending / processing / malformed -> UNKNOWN; rejected / cancelled / reversed -> FAILED.
             for (String ambStatus : new String[] { "queued", "pending", "processing" }) {
                 postBody.set("{\"id\":\"pout_a\",\"status\":\"" + ambStatus + "\"}");
                 assertEquals("UNKNOWN", connector.execute(
@@ -129,7 +166,7 @@ class RazorpayXFinanceConnectorTest {
                         "jti-" + failStatus, "TR-" + failStatus, new BigDecimal("10.00"), "INR", "fp-1", input, validSig).status());
             }
 
-            // 5. 400/401/403/422 -> FAILED; 409 / 429 / 500 / 302 -> UNKNOWN (no redirect followed).
+            // 6. 400/401/403/422 -> FAILED; 409 / 429 / 500 / 302 -> UNKNOWN (no redirect followed).
             for (int rej : new int[] { 400, 401, 403, 422 }) {
                 postStatus.set(rej);
                 assertEquals("FAILED", connector.execute(
@@ -142,7 +179,7 @@ class RazorpayXFinanceConnectorTest {
             }
             assertEquals(0, redirectHits.get());
 
-            // 6. queryStatus mapping.
+            // 7. queryStatus mapping.
             queryBody.set("{\"id\":\"pout_123\",\"status\":\"processed\"}");
             assertEquals("SUCCEEDED", connector.queryStatus("pout_123"));
             queryBody.set("{\"id\":\"pout_123\",\"status\":\"reversed\"}");

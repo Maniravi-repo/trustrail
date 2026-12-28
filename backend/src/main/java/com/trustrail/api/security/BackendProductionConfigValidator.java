@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import com.trustrail.api.authorization.DecisionSigner;
+import com.trustrail.api.authorization.TenantDecisionSignerResolver;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -30,11 +31,15 @@ public class BackendProductionConfigValidator {
     private final String trustStorePath;
     private final String trustStorePassword;
     private final String signingKeyId;
+    private final String signingProviderType;
     private final boolean requireHardwareBackedSigner;
+    private final boolean requireTenantIsolatedKeys;
+    private final boolean allowSharedKeyInProduction;
     private final boolean allowPrivateEndpoints;
     private final boolean requirePeerIdentityBinding;
     private final RevocationMtlsSslContextFactory mtlsFactory;
     private final DecisionSigner decisionSigner;
+    private final TenantDecisionSignerResolver signerResolver;
 
     public BackendProductionConfigValidator(
             boolean productionMode,
@@ -51,7 +56,31 @@ public class BackendProductionConfigValidator {
             @Nullable DecisionSigner decisionSigner) {
         this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
                 keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
-                signingKeyId, requireHardwareBackedSigner, false, true, mtlsFactory, decisionSigner);
+                signingKeyId, "env", requireHardwareBackedSigner, true, false,
+                false, true, mtlsFactory, decisionSigner, null);
+    }
+
+    public BackendProductionConfigValidator(
+            boolean productionMode,
+            String pushAuthToken,
+            boolean pushMtlsEnabled,
+            boolean pushMtlsRequired,
+            String keyStorePath,
+            String keyStorePassword,
+            String trustStorePath,
+            String trustStorePassword,
+            String signingKeyId,
+            String signingProviderType,
+            boolean requireHardwareBackedSigner,
+            boolean allowPrivateEndpoints,
+            boolean requirePeerIdentityBinding,
+            @Nullable RevocationMtlsSslContextFactory mtlsFactory,
+            @Nullable DecisionSigner decisionSigner) {
+        this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
+                keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
+                signingKeyId, signingProviderType, requireHardwareBackedSigner,
+                false, true, allowPrivateEndpoints, requirePeerIdentityBinding,
+                mtlsFactory, decisionSigner, null);
     }
 
     @Autowired
@@ -65,11 +94,15 @@ public class BackendProductionConfigValidator {
             @Value("${trustrail.gateway.push-mtls.trust-store-path:}") String trustStorePath,
             @Value("${trustrail.gateway.push-mtls.trust-store-password:}") String trustStorePassword,
             @Value("${trustrail.authorization.signing-key-id:}") String signingKeyId,
+            @Value("${trustrail.authorization.signing.provider:env}") String signingProviderType,
             @Value("${trustrail.authorization.require-hardware-backed-signer:false}") boolean requireHardwareBackedSigner,
+            @Value("${trustrail.authorization.signing.require-tenant-isolated-keys:false}") boolean requireTenantIsolatedKeys,
+            @Value("${trustrail.authorization.signing.allow-shared-key-in-production:false}") boolean allowSharedKeyInProduction,
             @Value("${trustrail.gateway.egress.allow-private-endpoints:false}") boolean allowPrivateEndpoints,
             @Value("${trustrail.gateway.push-mtls.require-peer-identity-binding:false}") boolean requirePeerIdentityBinding,
             @Nullable RevocationMtlsSslContextFactory mtlsFactory,
-            @Nullable DecisionSigner decisionSigner) {
+            @Nullable DecisionSigner decisionSigner,
+            @Nullable TenantDecisionSignerResolver signerResolver) {
         this.productionMode = productionMode;
         this.pushAuthToken = pushAuthToken;
         this.pushMtlsEnabled = pushMtlsEnabled;
@@ -79,11 +112,15 @@ public class BackendProductionConfigValidator {
         this.trustStorePath = trustStorePath;
         this.trustStorePassword = trustStorePassword;
         this.signingKeyId = signingKeyId;
+        this.signingProviderType = signingProviderType;
         this.requireHardwareBackedSigner = requireHardwareBackedSigner;
+        this.requireTenantIsolatedKeys = requireTenantIsolatedKeys;
+        this.allowSharedKeyInProduction = allowSharedKeyInProduction;
         this.allowPrivateEndpoints = allowPrivateEndpoints;
         this.requirePeerIdentityBinding = requirePeerIdentityBinding;
         this.mtlsFactory = mtlsFactory;
         this.decisionSigner = decisionSigner;
+        this.signerResolver = signerResolver;
     }
 
     @PostConstruct
@@ -152,9 +189,21 @@ public class BackendProductionConfigValidator {
             if (isBlank(decisionSigner.publicKeyX509Base64())) {
                 v.add("DecisionSigner must expose a valid X.509 public key in production");
             }
-            if (requireHardwareBackedSigner && !decisionSigner.isHardwareBacked()) {
-                v.add("DecisionSigner must be hardware-backed (HSM/KMS) when require-hardware-backed-signer=true");
+            String normalizedProvider = signingProviderType == null ? "" : signingProviderType.trim();
+            if ("env".equalsIgnoreCase(normalizedProvider)) {
+                v.add("trustrail.authorization.signing.provider must not be 'env' in production (hardware-backed KMS/HSM mandatory)");
             }
+            if (!decisionSigner.isHardwareBacked()) {
+                v.add("DecisionSigner must be hardware-backed (HSM/KMS) in production"
+                        + (requireHardwareBackedSigner ? " (require-hardware-backed-signer=true)" : ""));
+            }
+        }
+        if (!requireTenantIsolatedKeys && !allowSharedKeyInProduction) {
+            v.add("trustrail.authorization.signing.require-tenant-isolated-keys must be true in production"
+                    + " unless allow-shared-key-in-production=true is explicitly approved");
+        }
+        if (requireTenantIsolatedKeys && (signerResolver == null || signerResolver.tenantSignerCount() == 0)) {
+            v.add("Tenant KMS isolation is required, but no dedicated tenant KMS signers are configured");
         }
         return v;
     }
