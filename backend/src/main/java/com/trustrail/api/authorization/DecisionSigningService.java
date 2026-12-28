@@ -23,6 +23,7 @@ public class DecisionSigningService implements DecisionSigner {
     private final PrivateKey privateKey;
     private final PublicKey publicKey;
     private final String keyId;
+    private final boolean ephemeral;
 
     public DecisionSigningService(
             @Value("${trustrail.authorization.signing-key-pkcs8-base64:}") String privateKeyBase64,
@@ -35,6 +36,7 @@ public class DecisionSigningService implements DecisionSigner {
                 this.privateKey = pair.getPrivate();
                 this.publicKey = pair.getPublic();
                 this.keyId = "local-ephemeral-" + UUID.randomUUID();
+                this.ephemeral = true;
                 LOGGER.warn("No decision signing key configured; using an ephemeral local key. Configure a managed Ed25519 key outside local development.");
             } else {
                 if (publicKeyBase64 == null || publicKeyBase64.isBlank()) {
@@ -49,6 +51,7 @@ public class DecisionSigningService implements DecisionSigner {
                     throw new IllegalArgumentException("The decision signing key ID is required");
                 }
                 this.keyId = keyId;
+                this.ephemeral = false;
                 byte[] probe = "TrustRail Ed25519 key-pair check".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
                 Signature checker = Signature.getInstance("Ed25519");
                 checker.initSign(privateKey);
@@ -86,6 +89,16 @@ public class DecisionSigningService implements DecisionSigner {
 
     public boolean verify(byte[] payload, String signatureBase64Url) {
         return verifyEd25519(publicKey, payload, signatureBase64Url);
+    }
+
+    @Override
+    public boolean isEphemeral() {
+        return ephemeral;
+    }
+
+    @Override
+    public boolean isHardwareBacked() {
+        return false;
     }
 
     public static boolean verifyEd25519(String publicKeyX509Base64, byte[] payload, String signatureBase64Url) {

@@ -24,7 +24,8 @@ Compromised or malicious agent; malicious tenant user; compromised integration; 
 | Gateway crash / lost confirmation | PostgreSQL transactional outbox (`gateway_confirm_outbox`), atomic CTE `FOR UPDATE SKIP LOCKED` workers, exponential backoff, `DEAD_LETTER` alerting via mandatory `OutboxScheduler` |
 | Unauthorized / rolled-back / sniffed revocation | HTTPS-only registration and push (`GatewayRegistryController` + `GatewayRevocationPushService`), reloadable `TLSv1.3` outbound mTLS (`RevocationMtlsSslContextFactory`), dedicated `X-Revocation-Auth` credential, required `gatewayId`, pinned `tenantId`, monotonic epoch enforcement |
 | Concurrent multi-scope overspend | Deterministic hierarchical locking (`GLOBAL` → `ENTITY` → `TENANT`) in `gateway_scope_locks` |
-| Insecure production gateway boot | `GatewayProductionConfigValidator` enforcing HTTPS, inbound mTLS (`client-auth=need`), outbound mTLS (`mtls.enabled=true` with validated PKCS#12 stores), mandatory `outbox.scheduler-enabled=true`, `postgres` ledger, non-ephemeral keys, and mandatory cloud sync |
+| Insecure production gateway boot | `GatewayProductionConfigValidator` enforcing HTTPS, inbound mTLS (`client-auth=need`), outbound mTLS (`mtls.enabled=true` with validated PKCS#12 stores), mandatory `outbox.scheduler-enabled=true`, rejection of `MockFinanceConnector` / simulated connectors, non-ephemeral signing provider (and HSM/KMS when `require-hardware-backed=true`), `postgres` ledger, and mandatory cloud sync |
+| Insecure production backend boot | `BackendProductionConfigValidator` enforcing `push-mtls.enabled=true`, `push-mtls.required=true`, validated PKCS#12 stores, non-blank `push-auth-token`, non-ephemeral Ed25519 `DecisionSigner`, and HSM/KMS when `require-hardware-backed-signer=true` |
 
 ## Security requirements
 - Fail closed for financial authorization when a mandatory control is unavailable.

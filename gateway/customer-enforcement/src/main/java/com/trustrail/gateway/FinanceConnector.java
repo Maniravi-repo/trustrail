@@ -4,8 +4,21 @@ import java.math.BigDecimal;
 
 /**
  * Customer-owned execution adapter boundary for downstream ERP / bank APIs.
- * Real implementations must verify the customer Ed25519 co-signature before
- * releasing funds and enforce idempotency using idempotencyReference.
+ *
+ * <p><strong>Production implementation contract:</strong>
+ * <ul>
+ *   <li>Verify the customer-owned Ed25519 co-signature ({@code localCoSignature}
+ *       over {@code coSignInput}) against the customer-trusted public key before
+ *       initiating any funds movement.</li>
+ *   <li>Enforce strict idempotency on {@code idempotencyReference} so retries or
+ *       timeouts never release funds twice.</li>
+ *   <li>Hold ERP / bank execution credentials exclusively inside this adapter
+ *       boundary — never expose them to AI agents or TrustRail Cloud.</li>
+ *   <li>Return {@code UNKNOWN} on uncertain network/timeout outcomes and resolve
+ *       them deterministically via {@link #queryStatus(String)} before retrying.</li>
+ *   <li>Keep {@link #isSimulated()} returning {@code false}; simulated connectors
+ *       are unconditionally rejected when {@code trustrail.gateway.production-mode=true}.</li>
+ * </ul>
  */
 public interface FinanceConnector {
 
@@ -19,4 +32,12 @@ public interface FinanceConnector {
             String localCoSignature);
 
     String queryStatus(String executionReference);
+
+    /**
+     * Returns {@code true} for sandbox, mock, or simulated connectors.
+     * Production startup rejects any connector returning {@code true}.
+     */
+    default boolean isSimulated() {
+        return false;
+    }
 }

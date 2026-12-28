@@ -215,27 +215,33 @@ class DualRootEnforcerTest {
         GatewayProductionConfigValidator invalid = new GatewayProductionConfigValidator(
                 true, "file", true, true, false,
                 "http://insecure-cloud", "", "", "", "same-token", "same-token", 0, "none", false,
-                false, false, "", "", "", "", null);
+                false, false, "", "", "", "", null,
+                "mock", null, "env", true, null);
         List<String> violations = invalid.collectViolations();
-        assertTrue(violations.size() >= 10);
+        assertTrue(violations.size() >= 12);
         assertThrows(IllegalStateException.class, invalid::validate);
 
-        // Production config with scheduler disabled or outbound mTLS disabled must fail closed.
-        GatewayProductionConfigValidator missingSchedulerAndMtls = new GatewayProductionConfigValidator(
+        // Production config with scheduler disabled, outbound mTLS disabled, mock connector, or missing signer must fail closed.
+        GatewayProductionConfigValidator missingControls = new GatewayProductionConfigValidator(
                 true, "postgres", false, false, true,
                 "https://cloud.trustrail.example", "pubkey-base64", "trustrail-prod", "tenant-prod",
                 "exec-secret-1", "rev-secret-2", 30, "need", true,
-                false, false, "", "", "", "", null);
-        List<String> missingViolations = missingSchedulerAndMtls.collectViolations();
+                false, false, "", "", "", "", null,
+                "mock", connector, "env", true, localSigner);
+        List<String> missingViolations = missingControls.collectViolations();
         assertTrue(missingViolations.stream().anyMatch(m -> m.contains("scheduler-enabled")));
         assertTrue(missingViolations.stream().anyMatch(m -> m.contains("mtls.enabled")));
-        assertThrows(IllegalStateException.class, missingSchedulerAndMtls::validate);
+        assertTrue(missingViolations.stream().anyMatch(m -> m.contains("MockFinanceConnector")));
+        assertTrue(missingViolations.stream().anyMatch(m -> m.contains("ephemeral")));
+        assertTrue(missingViolations.stream().anyMatch(m -> m.contains("hardware-backed")));
+        assertThrows(IllegalStateException.class, missingControls::validate);
 
         // Non-production skips enforcement cleanly.
         GatewayProductionConfigValidator dev = new GatewayProductionConfigValidator(
                 false, "file", true, true, false,
                 "", "", "", "", "", "", 0, "none", false,
-                false, false, "", "", "", "", null);
+                false, false, "", "", "", "", null,
+                "mock", connector, "env", false, localSigner);
         dev.validate();
     }
 

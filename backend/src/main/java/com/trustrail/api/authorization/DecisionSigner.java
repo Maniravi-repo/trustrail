@@ -13,4 +13,20 @@ public interface DecisionSigner {
     String sign(byte[] payload);
 
     boolean verify(byte[] payload, String signatureBase64Url);
+
+    /**
+     * True when the signing private key is protected by an HSM/KMS and never
+     * held in JVM heap memory.
+     */
+    default boolean isHardwareBacked() {
+        return false;
+    }
+
+    /**
+     * True when an ephemeral in-memory key was generated for local development.
+     * Production startup rejects ephemeral signers.
+     */
+    default boolean isEphemeral() {
+        return false;
+    }
 }

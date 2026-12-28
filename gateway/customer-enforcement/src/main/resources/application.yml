@@ -35,6 +35,11 @@ trustrail:
     ledger-mode: ${GATEWAY_LEDGER_MODE:file}
     ledger-path: ${GATEWAY_LEDGER_PATH:./data/gateway-ledger.json}
     allow-ephemeral-file-ledger: ${GATEWAY_ALLOW_EPHEMERAL_FILE_LEDGER:false}
+    finance-connector:
+      mode: ${GATEWAY_FINANCE_CONNECTOR_MODE:mock}
+    signing:
+      provider: ${GATEWAY_SIGNING_PROVIDER:env}
+      require-hardware-backed: ${GATEWAY_SIGNING_REQUIRE_HARDWARE_BACKED:false}
     outbox:
       scheduler-enabled: ${GATEWAY_OUTBOX_SCHEDULER_ENABLED:false}
       poll-interval-ms: ${GATEWAY_OUTBOX_POLL_INTERVAL_MS:5000}

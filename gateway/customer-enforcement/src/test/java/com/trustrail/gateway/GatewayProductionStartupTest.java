@@ -5,8 +5,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -27,8 +33,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Verifies Spring production startup enforcement for outbox scheduling and
- * outbound mTLS, plus OutboxScheduler dead-letter alerting.
+ * Verifies Spring production startup enforcement for outbox scheduling,
+ * outbound mTLS, non-simulated FinanceConnector, and hardware-backed /
+ * non-ephemeral GatewaySigningProvider, plus OutboxScheduler dead-letter alerting.
  */
 class GatewayProductionStartupTest {
 
@@ -62,6 +69,75 @@ class GatewayProductionStartupTest {
         }
     }
 
+    @Configuration
+    static class ProductionAdaptersConfig {
+        @Bean
+        GatewaySigningProvider hardwareBackedSigner() throws Exception {
+            KeyPair pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            String pub = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
+            ExternalKmsGatewaySigner signer = new ExternalKmsGatewaySigner("hsm-key-prod-1", pub) {
+                @Override
+                public String sign(byte[] payload) {
+                    try {
+                        Signature s = Signature.getInstance("Ed25519");
+                        s.initSign(pair.getPrivate());
+                        s.update(payload);
+                        return Base64.getUrlEncoder().withoutPadding().encodeToString(s.sign());
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+            };
+            signer.verifySelfTest();
+            return signer;
+        }
+
+        @Bean
+        FinanceConnector productionConnector(GatewaySigningProvider signer) {
+            return new NonSimulatedTestConnector(signer.publicKeyX509Base64());
+        }
+    }
+
+    @Configuration
+    static class SpoofedSimulatedConnectorConfig {
+        @Bean
+        FinanceConnector spoofedConnector() {
+            return new FinanceConnector() {
+                @Override public boolean isSimulated() { return true; }
+                @Override public GatewayModels.ExecutionOutcome execute(
+                        String jti, String ref, BigDecimal amt, String ccy, String fp, String in, String sig) {
+                    return new GatewayModels.ExecutionOutcome("SUCCEEDED", ref, "spoof");
+                }
+                @Override public String queryStatus(String ref) { return "SUCCEEDED"; }
+            };
+        }
+    }
+
+    private static final class NonSimulatedTestConnector implements FinanceConnector {
+        private final String trustedPubKey;
+
+        NonSimulatedTestConnector(String trustedPubKey) {
+            this.trustedPubKey = trustedPubKey;
+        }
+
+        @Override
+        public GatewayModels.ExecutionOutcome execute(
+                String jti, String idempotencyReference, BigDecimal amount,
+                String currency, String beneficiaryFingerprint, String coSignInput, String localCoSignature) {
+            if (coSignInput == null || localCoSignature == null
+                    || !GatewaySigner.verifyEd25519(
+                            trustedPubKey, coSignInput.getBytes(StandardCharsets.UTF_8), localCoSignature)) {
+                throw new SecurityException("Invalid customer co-signature");
+            }
+            return new GatewayModels.ExecutionOutcome("SUCCEEDED", idempotencyReference, "ok");
+        }
+
+        @Override
+        public String queryStatus(String executionReference) {
+            return "UNKNOWN";
+        }
+    }
+
     @Test
     void productionStartupFailsWhenSchedulerOrOutboundMtlsDisabledOrInvalidAndSucceedsWhenValid() throws Exception {
         Path caKs = tempDir.resolve("ca.p12");
@@ -78,40 +154,122 @@ class GatewayProductionStartupTest {
         String pw = "changeit-test-2026";
         Map<String, Object> validProps = baseValidProdProps(clientKs, trustStore, pw);
 
-        // 1. Valid production config starts cleanly and registers OutboxScheduler.
-        try (AnnotationConfigApplicationContext ctx = startContext(validProps)) {
+        // 1. Valid production config starts cleanly with non-simulated connector & HSM signer.
+        try (AnnotationConfigApplicationContext ctx = startContext(validProps, ProductionAdaptersConfig.class)) {
             assertTrue(ctx.containsBean("outboxScheduler"));
             assertTrue(ctx.getBean(MtlsSslContextFactory.class).isEnabled());
+            assertFalse(ctx.getBean(FinanceConnector.class).isSimulated());
+            assertTrue(ctx.getBean(GatewaySigningProvider.class).isHardwareBacked());
         }
 
         // 2. Production startup MUST fail if outbox scheduler is disabled.
         Map<String, Object> noScheduler = new HashMap<>(validProps);
         noScheduler.put("trustrail.gateway.outbox.scheduler-enabled", "false");
-        BeanCreationException schedEx = assertThrows(BeanCreationException.class, () -> startContext(noScheduler));
-        assertTrue(rootMessage(schedEx).contains("scheduler-enabled"));
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(noScheduler, ProductionAdaptersConfig.class))).contains("scheduler-enabled"));
 
         // 3. Production startup MUST fail if outbound mTLS is disabled.
         Map<String, Object> noMtls = new HashMap<>(validProps);
         noMtls.put("trustrail.gateway.mtls.enabled", "false");
-        BeanCreationException mtlsEx = assertThrows(BeanCreationException.class, () -> startContext(noMtls));
-        assertTrue(rootMessage(mtlsEx).contains("mtls.enabled"));
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(noMtls, ProductionAdaptersConfig.class))).contains("mtls.enabled"));
 
-        // 4. Production startup MUST fail if client keystore is missing.
+        // 4. Production startup MUST fail if client keystore is missing or expired.
         Map<String, Object> missingKs = new HashMap<>(validProps);
         missingKs.put("trustrail.gateway.mtls.key-store-path", tempDir.resolve("missing.p12").toString());
-        assertThrows(BeanCreationException.class, () -> startContext(missingKs));
+        assertThrows(BeanCreationException.class, () -> startContext(missingKs, ProductionAdaptersConfig.class));
 
-        // 5. Production startup MUST fail if client certificate is expired.
         Map<String, Object> expired = new HashMap<>(validProps);
         expired.put("trustrail.gateway.mtls.key-store-path", expiredKs.toString());
-        assertThrows(BeanCreationException.class, () -> startContext(expired));
+        assertThrows(BeanCreationException.class, () -> startContext(expired, ProductionAdaptersConfig.class));
+    }
+
+    @Test
+    void productionStartupRejectsMockSimulatedMissingConnectorsAndUnsafeSigners() throws Exception {
+        Path caKs = tempDir.resolve("ca2.p12");
+        Path caCert = tempDir.resolve("ca2.cer");
+        Path trustStore = tempDir.resolve("trust2.p12");
+        Path clientKs = tempDir.resolve("client2.p12");
+        MtlsSslContextFactoryTest.createCa(caKs, caCert, "CN=TrustRail-Phase1-CA");
+        MtlsSslContextFactoryTest.createTrustStore(trustStore, "ca", caCert);
+        MtlsSslContextFactoryTest.createSignedCert(caKs, caCert, clientKs, "gw", "CN=gw-p1", null, "30", null);
+        String pw = "changeit-test-2026";
+        Map<String, Object> validProps = baseValidProdProps(clientKs, trustStore, pw);
+
+        // 1. MockFinanceConnector bean MUST fail production startup.
+        Map<String, Object> mockMode = new HashMap<>(validProps);
+        mockMode.put("trustrail.gateway.finance-connector.mode", "mock");
+        mockMode.put("trustrail.gateway.signing.provider", "env");
+        mockMode.put("trustrail.gateway.allow-ephemeral-signing-key", "true");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(mockMode, GatewaySigner.class, MockFinanceConnector.class)))
+                .contains("MockFinanceConnector"));
+
+        // 2. Spoofed connector returning isSimulated()=true MUST fail production startup.
+        Map<String, Object> spoofMode = new HashMap<>(validProps);
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(spoofMode, SpoofedSimulatedConnectorConfig.class)))
+                .contains("simulated"));
+
+        // 3. Missing FinanceConnector bean MUST fail production startup.
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(validProps)))
+                .contains("FinanceConnector"));
+
+        // 4. finance-connector.mode=mock even with a non-simulated connector MUST fail startup.
+        Map<String, Object> badConnectorMode = new HashMap<>(validProps);
+        badConnectorMode.put("trustrail.gateway.finance-connector.mode", "mock");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(badConnectorMode, ProductionAdaptersConfig.class)))
+                .contains("finance-connector.mode"));
+
+        // 5. Ephemeral software signer MUST fail production startup.
+        Map<String, Object> envEphemeral = new HashMap<>(validProps);
+        envEphemeral.put("trustrail.gateway.signing.provider", "env");
+        envEphemeral.put("trustrail.gateway.signing.require-hardware-backed", "false");
+        envEphemeral.put("trustrail.gateway.allow-ephemeral-signing-key", "true");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(envEphemeral, GatewaySigner.class)))
+                .contains("ephemeral"));
+
+        // 6. require-hardware-backed=true with software GatewaySigner MUST fail startup.
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        KeyPair other = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String privB64 = Base64.getEncoder().encodeToString(kp.getPrivate().getEncoded());
+        String pubB64 = Base64.getEncoder().encodeToString(kp.getPublic().getEncoded());
+        String wrongPubB64 = Base64.getEncoder().encodeToString(other.getPublic().getEncoded());
+
+        Map<String, Object> softwareWithHsmReq = new HashMap<>(validProps);
+        softwareWithHsmReq.put("trustrail.gateway.signing.provider", "env");
+        softwareWithHsmReq.put("trustrail.gateway.signing.require-hardware-backed", "true");
+        softwareWithHsmReq.put("trustrail.gateway.local-signing-key-pkcs8-base64", privB64);
+        softwareWithHsmReq.put("trustrail.gateway.local-signing-key-public-x509-base64", pubB64);
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(softwareWithHsmReq, GatewaySigner.class)))
+                .contains("hardware-backed"));
+
+        // 7. Mismatched Ed25519 key pair in GatewaySigner MUST fail initialization.
+        assertThrows(IllegalArgumentException.class,
+                () -> new GatewaySigner(privB64, wrongPubB64, "gw-k1", false));
+
+        // 8. ExternalKmsGatewaySigner.verifySelfTest() fails on bad remote signature.
+        ExternalKmsGatewaySigner brokenHsm = new ExternalKmsGatewaySigner("broken-hsm-1", pubB64) {
+            @Override public String sign(byte[] payload) {
+                return Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[64]);
+            }
+        };
+        assertThrows(IllegalStateException.class, brokenHsm::verifySelfTest);
+
+        // 9. Production connector contract rejects missing/forged co-signature.
+        NonSimulatedTestConnector connector = new NonSimulatedTestConnector(pubB64);
+        assertThrows(SecurityException.class, () -> connector.execute(
+                "jti-1", "TR-1", new BigDecimal("10.00"), "USD", "fp-1", "payload", "forged-sig"));
     }
 
     @Test
     void outboxSchedulerEmitsCriticalErrorAlertOnDeadLetterRecords() {
         InMemoryConfirmationOutbox outbox = new InMemoryConfirmationOutbox();
         outbox.enqueue("dlq-1", "dec-1", "TR-1", "SUCCEEDED");
-        // Exhaust default max attempts (10) against a permanently failing cloud.
         CloudControlPlaneClient down = new CloudControlPlaneClient() {
             @Override public boolean isEnabled() { return true; }
             @Override public void consume(String t, String h, String g, String k) { }
@@ -144,11 +302,14 @@ class GatewayProductionStartupTest {
         }
     }
 
-    private static AnnotationConfigApplicationContext startContext(Map<String, Object> props) {
+    private static AnnotationConfigApplicationContext startContext(Map<String, Object> props, Class<?>... extra) {
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", props));
         ctx.register(StubOutboxConfig.class, MtlsSslContextFactory.class,
                 GatewayProductionConfigValidator.class, OutboxScheduler.class);
+        if (extra != null && extra.length > 0) {
+            ctx.register(extra);
+        }
         ctx.refresh();
         return ctx;
     }
@@ -175,6 +336,9 @@ class GatewayProductionStartupTest {
         props.put("trustrail.gateway.mtls.key-store-password", pw);
         props.put("trustrail.gateway.mtls.trust-store-path", trustStore.toString());
         props.put("trustrail.gateway.mtls.trust-store-password", pw);
+        props.put("trustrail.gateway.finance-connector.mode", "production");
+        props.put("trustrail.gateway.signing.provider", "hsm");
+        props.put("trustrail.gateway.signing.require-hardware-backed", "true");
         return props;
     }
 

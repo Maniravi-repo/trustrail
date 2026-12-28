@@ -1,0 +1,135 @@
+package com.trustrail.api.security;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import com.trustrail.api.authorization.DecisionSigner;
+import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.Nullable;
+import org.springframework.stereotype.Component;
+
+/**
+ * Fail-closed startup guard for TrustRail Cloud API when
+ * {@code trustrail.production-mode=true}. Enforces:
+ * - Outbound revocation push mTLS enabled AND required
+ * - Valid non-expired PKCS#12 client keystore (with private key) and CA truststore
+ * - Non-blank dedicated revocation push auth token
+ * - Non-ephemeral decision signing key (and hardware-backed when required)
+ */
+@Component
+public class BackendProductionConfigValidator {
+
+    private final boolean productionMode;
+    private final String pushAuthToken;
+    private final boolean pushMtlsEnabled;
+    private final boolean pushMtlsRequired;
+    private final String keyStorePath;
+    private final String keyStorePassword;
+    private final String trustStorePath;
+    private final String trustStorePassword;
+    private final String signingKeyId;
+    private final boolean requireHardwareBackedSigner;
+    private final RevocationMtlsSslContextFactory mtlsFactory;
+    private final DecisionSigner decisionSigner;
+
+    @Autowired
+    public BackendProductionConfigValidator(
+            @Value("${trustrail.production-mode:false}") boolean productionMode,
+            @Value("${trustrail.gateway.push-auth-token:}") String pushAuthToken,
+            @Value("${trustrail.gateway.push-mtls.enabled:false}") boolean pushMtlsEnabled,
+            @Value("${trustrail.gateway.push-mtls.required:false}") boolean pushMtlsRequired,
+            @Value("${trustrail.gateway.push-mtls.key-store-path:}") String keyStorePath,
+            @Value("${trustrail.gateway.push-mtls.key-store-password:}") String keyStorePassword,
+            @Value("${trustrail.gateway.push-mtls.trust-store-path:}") String trustStorePath,
+            @Value("${trustrail.gateway.push-mtls.trust-store-password:}") String trustStorePassword,
+            @Value("${trustrail.authorization.signing-key-id:}") String signingKeyId,
+            @Value("${trustrail.authorization.require-hardware-backed-signer:false}") boolean requireHardwareBackedSigner,
+            @Nullable RevocationMtlsSslContextFactory mtlsFactory,
+            @Nullable DecisionSigner decisionSigner) {
+        this.productionMode = productionMode;
+        this.pushAuthToken = pushAuthToken;
+        this.pushMtlsEnabled = pushMtlsEnabled;
+        this.pushMtlsRequired = pushMtlsRequired;
+        this.keyStorePath = keyStorePath;
+        this.keyStorePassword = keyStorePassword;
+        this.trustStorePath = trustStorePath;
+        this.trustStorePassword = trustStorePassword;
+        this.signingKeyId = signingKeyId;
+        this.requireHardwareBackedSigner = requireHardwareBackedSigner;
+        this.mtlsFactory = mtlsFactory;
+        this.decisionSigner = decisionSigner;
+    }
+
+    @PostConstruct
+    public void validate() {
+        if (!productionMode) {
+            return;
+        }
+        List<String> violations = collectViolations();
+        if (!violations.isEmpty()) {
+            throw new IllegalStateException(
+                    "Production backend configuration rejected (failing closed): " + String.join("; ", violations));
+        }
+    }
+
+    public List<String> collectViolations() {
+        List<String> v = new ArrayList<>();
+        if (isBlank(pushAuthToken)) {
+            v.add("trustrail.gateway.push-auth-token must be configured in production");
+        }
+        if (!pushMtlsEnabled) {
+            v.add("trustrail.gateway.push-mtls.enabled must be true in production");
+        }
+        if (!pushMtlsRequired) {
+            v.add("trustrail.gateway.push-mtls.required must be true in production");
+        }
+        if (pushMtlsEnabled) {
+            boolean hasStores = true;
+            if (isBlank(keyStorePath) || isBlank(keyStorePassword)) {
+                v.add("trustrail.gateway.push-mtls.key-store-path and key-store-password must be configured in production");
+                hasStores = false;
+            }
+            if (isBlank(trustStorePath) || isBlank(trustStorePassword)) {
+                v.add("trustrail.gateway.push-mtls.trust-store-path and trust-store-password must be configured in production");
+                hasStores = false;
+            }
+            if (hasStores) {
+                try {
+                    if (mtlsFactory != null && mtlsFactory.isEnabled()) {
+                        mtlsFactory.reload();
+                    } else {
+                        new RevocationMtlsSslContextFactory(
+                                true, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword);
+                    }
+                } catch (IllegalStateException exception) {
+                    v.add("revocation push mTLS stores invalid in production: " + exception.getMessage());
+                }
+            }
+        }
+        if (decisionSigner == null) {
+            v.add("DecisionSigner bean must be configured in production");
+        } else {
+            if (decisionSigner.isEphemeral()) {
+                v.add("decision signing key must not be ephemeral in production");
+            }
+            if (isBlank(decisionSigner.keyId())
+                    || decisionSigner.keyId().startsWith("local-ephemeral-")
+                    || (!isBlank(signingKeyId) && signingKeyId.startsWith("local-ephemeral-"))) {
+                v.add("trustrail.authorization.signing-key-id must not use local-ephemeral-* in production");
+            }
+            if (isBlank(decisionSigner.publicKeyX509Base64())) {
+                v.add("DecisionSigner must expose a valid X.509 public key in production");
+            }
+            if (requireHardwareBackedSigner && !decisionSigner.isHardwareBacked()) {
+                v.add("DecisionSigner must be hardware-backed (HSM/KMS) when require-hardware-backed-signer=true");
+            }
+        }
+        return v;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+}

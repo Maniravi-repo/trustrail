@@ -8,8 +8,9 @@
 |---|---|---|
 | Pending cloud confirmations | In-memory `ConcurrentHashMap` (lost on restart) | PostgreSQL transactional outbox (`gateway_confirm_outbox` in `V2`) written atomically in the same DB transaction as outcome updates |
 | Concurrent outbox workers & scheduling | Uncoordinated single map; manual trigger only | Atomic CTE `UPDATE ... FROM claimed ... FOR UPDATE SKIP LOCKED RETURNING` (`JdbcConfirmationOutbox` + `OutboxWorker`) with exponential backoff, `DEAD_LETTER` tracking, configurable `OutboxScheduler` (`CRITICAL` error alerting), and mandatory `scheduler-enabled=true` in production |
-| Downstream execution adapter | Hard-coded `MockFinanceConnector` dependency | `FinanceConnector` interface (`MockFinanceConnector` retained for sandbox/tests) |
-| Production transport & flags | No startup guard; HTTP allowed | `GatewayProductionConfigValidator` fails closed when `production-mode=true` unless HTTPS, inbound mTLS (`client-auth=need`), **outbound mTLS (`trustrail.gateway.mtls.enabled=true` with valid PKCS#12 client keystore & CA truststore)**, **`trustrail.gateway.outbox.scheduler-enabled=true`**, PostgreSQL ledger, non-ephemeral Ed25519 keys, cloud sync, pinned issuer/tenant/key, and bounded staleness are configured |
+| Downstream execution adapter | Hard-coded `MockFinanceConnector` dependency | `FinanceConnector` interface with `isSimulated()` production guard; `MockFinanceConnector` gated behind `finance-connector.mode=mock` and unconditionally rejected in production mode |
+| Signing key protection | Raw Base64 env-var keys; backend silently generated ephemeral keys | `GatewaySigningProvider` / `ExternalKmsGatewaySigner` and `DecisionSigner` hardware-backed/ephemeral flags; Ed25519 pair self-checks; `BackendProductionConfigValidator` & `GatewayProductionConfigValidator` reject ephemeral keys (and software keys when `require-hardware-backed=true`) |
+| Production transport & flags | No startup guard; HTTP allowed | `GatewayProductionConfigValidator` and `BackendProductionConfigValidator` fail closed when `production-mode=true` unless HTTPS, inbound & outbound mTLS (`push-mtls.enabled=true` & `push-mtls.required=true` on backend; `mtls.enabled=true` & `client-auth=need` on gateway), validated PKCS#12 stores, `outbox.scheduler-enabled=true`, non-mock `FinanceConnector`, non-ephemeral signing keys, PostgreSQL ledger, cloud sync, pinned issuer/tenant/key, and bounded staleness are configured |
 | Gateway outbound mTLS | No client certificate or cert validation | `MtlsSslContextFactory` loads PKCS#12 stores, requires private-key entry in client keystore, validates X.509 `notBefore`/`notAfter` on all certs and chains, enforces `TLSv1.3`, hot-reloads on mtime/size change without restarting, and fails closed on missing/corrupt/expired/unreadable stores |
 | Backend revocation transport | Plaintext HTTP allowed; no outbound mTLS | `GatewayRegistryController` rejects non-HTTPS `endpointUrl` (`422`); `GatewayRevocationPushService` rejects all non-HTTPS URLs, requires `gatewayId`, sends dedicated `X-Revocation-Auth`, and uses reloadable PKCS#12 `TLSv1.3` outbound mTLS via `RevocationMtlsSslContextFactory` (`trustrail.gateway.push-mtls.required=true` enforces startup fail-closed) |
 | Revocation authentication | Shared `X-Gateway-Auth` token; no rollback check | Dedicated `X-Revocation-Auth` credential (must differ from execution `auth-token` in production); requires `gatewayId`; rejects cross-tenant, wrong-gateway, and backwards/stale epoch rollbacks |
@@ -40,6 +41,11 @@ trustrail:
     require-cloud-sync: true
     cloud-base-url: https://api.trustrail.example
     max-revocation-staleness-seconds: 30
+    finance-connector:
+      mode: production # Rejects MockFinanceConnector and any FinanceConnector returning isSimulated()=true
+    signing:
+      provider: hsm # kms | hsm (rejects env when require-hardware-backed=true)
+      require-hardware-backed: true
     outbox:
       scheduler-enabled: true # Required in production; startup fails closed if false
       poll-interval-ms: 5000
@@ -56,11 +62,15 @@ trustrail:
 
 ```yaml
 trustrail:
+  production-mode: true # Fails closed via BackendProductionConfigValidator
+  authorization:
+    signing-key-id: prod-ed25519-k1 # Must not start with local-ephemeral-
+    require-hardware-backed-signer: true # Recommended in production with HSM/KMS DecisionSigner
   gateway:
     push-auth-token: ${TRUSTRAIL_GATEWAY_PUSH_AUTH_TOKEN} # Must match gateway revocation-auth-token only
     push-mtls:
-      enabled: true # Enable outbound TLSv1.3 mTLS to customer gateways
-      required: true # Recommended in production: fail closed on startup if disabled
+      enabled: true # Mandatory in production-mode
+      required: true # Mandatory in production-mode
       key-store-path: /run/secrets/cloud-revocation-client.p12
       key-store-password: ${TRUSTRAIL_GATEWAY_PUSH_MTLS_KEY_STORE_PASSWORD}
       trust-store-path: /run/secrets/customer-gateway-ca-truststore.p12
@@ -72,11 +82,13 @@ trustrail:
 - Both `MtlsSslContextFactory` and `RevocationMtlsSslContextFactory` detect file modification time or size changes and swap in a freshly validated `TLSv1.3` `SSLContext` without restarting the JVM.
 - If a replacement store is missing, unreadable, corrupt, expired, or lacks a private-key entry, reload throws `IllegalStateException` and fails closed.
 
+### Real `FinanceConnector` & HSM/KMS Implementation Contract
+- **Finance connector:** Implement `FinanceConnector` inside the customer environment (`isSimulated()` returning `false`). Verify the customer-owned Ed25519 co-signature over `coSignInput` before releasing funds, enforce strict idempotency on `idempotencyReference`, keep ERP/bank credentials inside the connector boundary, and return `UNKNOWN` on timeouts for deterministic `queryStatus(...)` reconciliation.
+- **HSM/KMS co-signer:** Extend `ExternalKmsGatewaySigner` (`isHardwareBacked() == true`) so private key bytes stay inside AWS KMS, GCP Cloud KMS, Azure Managed HSM, or a PKCS#11 HSM, and call `verifySelfTest()` during initialization.
+
 ## Residual Risks & Deployment Prerequisites
-1. **Real `FinanceConnector` & HSM/KMS:** `MockFinanceConnector` must not be wired in production. Real ERP/bank adapters must verify **both** the cloud JWT and customer-owned Ed25519 co-signature (ideally held in an HSM/KMS).
+1. **Real `FinanceConnector` & HSM/KMS Clients Still Customer-Provided:** This repository now enforces the production boundary and startup rejection of mocks/ephemeral keys, but it does not ship a live bank/ERP adapter or cloud-vendor KMS/HSM SDK implementation.
 2. **External Outbox Alerting / Dead-Letter Monitoring:** `OutboxScheduler` logs `ERROR CRITICAL` when `DEAD_LETTER` records exist and exposes `GET /gateway/v1/outbox/dead-letter`. Operators must wire log-based/metric alerting to page on-call and reconcile dead-letter items against bank statements.
-3. **Backend mTLS Enforcement Default:** `trustrail.gateway.push-mtls.enabled` and `required` default to `false` for local dev/unit tests. Production manifests **must** set both to `true`.
-4. **Certificate Revocation & Pinning:** `MtlsSslContextFactory` and `RevocationMtlsSslContextFactory` validate X.509 time validity and CA trust chains, but do not yet perform OCSP/CRL checks or SAN/CN allowlist pinning per `gatewayId`.
-5. **External Secret & Key Rotation:** Rotate `auth-token` and `revocation-auth-token` independently; add multi-key pinning/JWKS overlap before rotating cloud Ed25519 keys.
-6. **SSRF Hardening on Gateway URLs:** `GatewayRegistryController` and `GatewayRevocationPushService` enforce `https://`, but production deployments should additionally restrict egress to approved customer CIDRs/domains via egress firewall rules.
-7. **Repository Visibility & PR Overlap:** Keep the repository private while under active security hardening. PR #1 and PR #2 both pin `pgjdbc 42.7.15` and configure CI PostgreSQL `17`; coordinate merge/rebase order during review.
+3. **Phase 2 Boundary Controls Still Open:** Both mTLS factories validate X.509 time validity and CA trust chains, but do not yet perform OCSP/CRL checks, SAN/CN-to-`gatewayId` pinning, or egress SSRF CIDR allowlisting.
+4. **External Secret & Key Rotation:** Rotate `auth-token` and `revocation-auth-token` independently; add multi-key pinning/JWKS overlap before rotating cloud Ed25519 keys.
+5. **Repository Visibility & PR Hygiene:** Keep the repository private while under active security hardening; coordinate PR #1, PR #2, and Phase 1 merge/rebase order cleanly.

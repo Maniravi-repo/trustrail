@@ -7,13 +7,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
  * Sandbox/test implementation of {@link FinanceConnector}. Never moves real money.
- * Independently verifies the customer-owned Ed25519 co-signature before executing.
+ * Registered only when {@code trustrail.gateway.finance-connector.mode=mock} (default
+ * for local/sandbox runs) and unconditionally rejected in production mode.
  */
 @Component
+@ConditionalOnProperty(name = "trustrail.gateway.finance-connector.mode", havingValue = "mock", matchIfMissing = true)
 public class MockFinanceConnector implements FinanceConnector {
 
     public enum Mode {
@@ -26,8 +29,13 @@ public class MockFinanceConnector implements FinanceConnector {
     private volatile String trustedGatewayPublicKeyX509Base64;
 
     @Autowired
-    public MockFinanceConnector(GatewaySigner gatewaySigner) {
+    public MockFinanceConnector(GatewaySigningProvider gatewaySigner) {
         this.trustedGatewayPublicKeyX509Base64 = gatewaySigner.publicKeyX509Base64();
+    }
+
+    @Override
+    public boolean isSimulated() {
+        return true;
     }
 
     void setModeForTest(Mode mode) {
