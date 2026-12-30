@@ -201,6 +201,13 @@ class BackendProductionConfigValidatorTest {
                 () -> startContextWithSigner(noBenScheduler, hardwareSigner(pubB64))))
                 .contains("beneficiary-sync.scheduler-enabled"));
 
+        // 8b3. revocation-heartbeat.scheduler-enabled=false MUST fail production startup (N-01).
+        Map<String, Object> noHeartbeat = new HashMap<>(valid);
+        noHeartbeat.put("trustrail.gateway.revocation-heartbeat.scheduler-enabled", "false");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContextWithSigner(noHeartbeat, hardwareSigner(pubB64))))
+                .contains("revocation-heartbeat.scheduler-enabled"));
+
         // 8c. Tenant KMS isolation mandatory in production unless explicitly opted into shared key.
         Map<String, Object> noIsolation = new HashMap<>(valid);
         noIsolation.put("trustrail.authorization.signing.require-tenant-isolated-keys", "false");
@@ -277,6 +284,7 @@ class BackendProductionConfigValidatorTest {
         props.put("trustrail.gateway.push-mtls.require-peer-identity-binding", "true");
         props.put("trustrail.gateway.egress.allow-private-endpoints", "false");
         props.put("trustrail.gateway.beneficiary-sync.scheduler-enabled", "true");
+        props.put("trustrail.gateway.revocation-heartbeat.scheduler-enabled", "true");
         props.put("trustrail.gateway.push-mtls.key-store-path", clientKs.toString());
         props.put("trustrail.gateway.push-mtls.key-store-password", PASSWORD);
         props.put("trustrail.gateway.push-mtls.trust-store-path", trustStore.toString());

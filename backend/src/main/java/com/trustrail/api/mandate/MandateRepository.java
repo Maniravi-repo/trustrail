@@ -98,6 +98,12 @@ public class MandateRepository {
         return mandates.stream().findFirst();
     }
 
+    public long tenantRevocationEpoch(UUID tenantId) {
+        Long epoch = jdbcTemplate.queryForObject(
+                "SELECT revocation_epoch FROM tenants WHERE id = ?", Long.class, tenantId);
+        return epoch == null || epoch <= 0 ? 1L : epoch;
+    }
+
     public MandateRecord updateStatus(UUID tenantId, UUID mandateId, String status) {
         if ("REVOKED".equals(status)) {
             // F-27: Bump only the revoked mandate's epoch so unrelated active mandates survive.

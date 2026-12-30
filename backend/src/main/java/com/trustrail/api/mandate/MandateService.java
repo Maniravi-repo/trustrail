@@ -15,6 +15,7 @@ import java.util.UUID;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.trustrail.api.security.GatewayRevocationPushService;
 import com.trustrail.api.security.TenantActor;
 import com.trustrail.api.security.TenantContext;
 import com.trustrail.api.webauthn.VerifiedWebAuthnAssertion;
@@ -32,6 +33,7 @@ public class MandateService {
     private final MandateIdempotencyRepository idempotencyRepository;
     private final MandateAuditRepository auditRepository;
     private final WebAuthnService webAuthnService;
+    private final GatewayRevocationPushService revocationPushService;
     private final TenantContext tenantContext;
     private final ObjectMapper objectMapper;
 
@@ -40,12 +42,14 @@ public class MandateService {
             MandateIdempotencyRepository idempotencyRepository,
             MandateAuditRepository auditRepository,
             WebAuthnService webAuthnService,
+            GatewayRevocationPushService revocationPushService,
             TenantContext tenantContext,
             ObjectMapper objectMapper) {
         this.mandateRepository = mandateRepository;
         this.idempotencyRepository = idempotencyRepository;
         this.auditRepository = auditRepository;
         this.webAuthnService = webAuthnService;
+        this.revocationPushService = revocationPushService;
         this.tenantContext = tenantContext;
         this.objectMapper = objectMapper;
     }
@@ -176,6 +180,11 @@ public class MandateService {
         }
         MandateRecord revoked = mandateRepository.updateStatus(actor.tenantId(), mandateId, "REVOKED");
         auditRepository.revoked(actor.tenantId(), actor.userId(), revoked);
+        if (revocationPushService != null) {
+            long tenantEpoch = mandateRepository.tenantRevocationEpoch(actor.tenantId());
+            revocationPushService.pushRevocation(
+                    actor.tenantId(), tenantEpoch, mandateId.toString(), revoked.revocationEpoch());
+        }
         return MandateResponse.from(revoked);
     }
 

@@ -32,7 +32,11 @@ public class GatewayProductionConfigValidator {
     private final boolean allowEphemeralSigningKey;
     private final boolean requireCloudSync;
     private final String cloudBaseUrl;
+    private final String cloudOAuthTokenUrl;
+    private final String cloudOAuthClientId;
+    private final String cloudOAuthClientSecret;
     private final String cloudPublicKey;
+    private final String cloudPublicKeysJson;
     private final String expectedIssuer;
     private final String expectedTenantId;
     private final String authToken;
@@ -53,6 +57,43 @@ public class GatewayProductionConfigValidator {
     private final boolean requireHardwareBackedSigning;
     private final GatewaySigningProvider signingProvider;
 
+    public GatewayProductionConfigValidator(
+            boolean productionMode,
+            String ledgerMode,
+            boolean allowEphemeralFileLedger,
+            boolean allowEphemeralSigningKey,
+            boolean requireCloudSync,
+            String cloudBaseUrl,
+            String cloudPublicKey,
+            String expectedIssuer,
+            String expectedTenantId,
+            String authToken,
+            String revocationAuthToken,
+            long maxRevocationStalenessSeconds,
+            String sslClientAuth,
+            boolean sslEnabled,
+            boolean outboxSchedulerEnabled,
+            boolean outboundMtlsEnabled,
+            String mtlsKeyStorePath,
+            String mtlsKeyStorePassword,
+            String mtlsTrustStorePath,
+            String mtlsTrustStorePassword,
+            @Nullable MtlsSslContextFactory mtlsSslContextFactory,
+            String financeConnectorMode,
+            @Nullable FinanceConnector financeConnector,
+            String signingProviderType,
+            boolean requireHardwareBackedSigning,
+            @Nullable GatewaySigningProvider signingProvider) {
+        this(productionMode, ledgerMode, allowEphemeralFileLedger, allowEphemeralSigningKey,
+                requireCloudSync, cloudBaseUrl,
+                "https://auth.trustrail.example/token", "gw-prod-client", "gw-prod-secret",
+                cloudPublicKey, "", expectedIssuer, expectedTenantId, authToken, revocationAuthToken,
+                maxRevocationStalenessSeconds, sslClientAuth, sslEnabled, outboxSchedulerEnabled,
+                outboundMtlsEnabled, mtlsKeyStorePath, mtlsKeyStorePassword, mtlsTrustStorePath,
+                mtlsTrustStorePassword, mtlsSslContextFactory, financeConnectorMode, financeConnector,
+                signingProviderType, requireHardwareBackedSigning, signingProvider);
+    }
+
     @Autowired
     public GatewayProductionConfigValidator(
             @Value("${trustrail.gateway.production-mode:false}") boolean productionMode,
@@ -61,7 +102,11 @@ public class GatewayProductionConfigValidator {
             @Value("${trustrail.gateway.allow-ephemeral-signing-key:false}") boolean allowEphemeralSigningKey,
             @Value("${trustrail.gateway.require-cloud-sync:true}") boolean requireCloudSync,
             @Value("${trustrail.gateway.cloud-base-url:}") String cloudBaseUrl,
+            @Value("${trustrail.gateway.cloud-oauth-token-url:}") String cloudOAuthTokenUrl,
+            @Value("${trustrail.gateway.cloud-oauth-client-id:}") String cloudOAuthClientId,
+            @Value("${trustrail.gateway.cloud-oauth-client-secret:}") String cloudOAuthClientSecret,
             @Value("${trustrail.gateway.cloud-public-key-x509-base64:}") String cloudPublicKey,
+            @Value("${trustrail.gateway.cloud-public-keys-json:}") String cloudPublicKeysJson,
             @Value("${trustrail.gateway.expected-issuer:}") String expectedIssuer,
             @Value("${trustrail.gateway.expected-tenant-id:}") String expectedTenantId,
             @Value("${trustrail.gateway.auth-token:}") String authToken,
@@ -87,7 +132,11 @@ public class GatewayProductionConfigValidator {
         this.allowEphemeralSigningKey = allowEphemeralSigningKey;
         this.requireCloudSync = requireCloudSync;
         this.cloudBaseUrl = cloudBaseUrl;
+        this.cloudOAuthTokenUrl = cloudOAuthTokenUrl;
+        this.cloudOAuthClientId = cloudOAuthClientId;
+        this.cloudOAuthClientSecret = cloudOAuthClientSecret;
         this.cloudPublicKey = cloudPublicKey;
+        this.cloudPublicKeysJson = cloudPublicKeysJson;
         this.expectedIssuer = expectedIssuer;
         this.expectedTenantId = expectedTenantId;
         this.authToken = authToken;
@@ -172,6 +221,10 @@ public class GatewayProductionConfigValidator {
         if (cloudBaseUrl == null || !cloudBaseUrl.trim().toLowerCase(Locale.ROOT).startsWith("https://")) {
             v.add("cloud-base-url must use https:// in production");
         }
+        if (isBlank(cloudOAuthTokenUrl) || !cloudOAuthTokenUrl.trim().toLowerCase(Locale.ROOT).startsWith("https://")
+                || isBlank(cloudOAuthClientId) || isBlank(cloudOAuthClientSecret)) {
+            v.add("OAuth2 client_credentials (https cloud-oauth-token-url, cloud-oauth-client-id, cloud-oauth-client-secret) are required in production (static bearer tokens are disallowed)");
+        }
         if (!sslEnabled || !"need".equalsIgnoreCase(sslClientAuth)) {
             v.add("inbound mTLS is required in production (server.ssl.enabled=true and server.ssl.client-auth=need)");
         }
@@ -204,8 +257,8 @@ public class GatewayProductionConfigValidator {
                 }
             }
         }
-        if (isBlank(cloudPublicKey)) {
-            v.add("cloud-public-key-x509-base64 must be pinned in production");
+        if (isBlank(cloudPublicKey) && isBlank(cloudPublicKeysJson)) {
+            v.add("cloud-public-key-x509-base64 or cloud-public-keys-json must be pinned in production");
         }
         if (isBlank(expectedIssuer) || isBlank(expectedTenantId)) {
             v.add("expected-issuer and expected-tenant-id must be pinned in production");
