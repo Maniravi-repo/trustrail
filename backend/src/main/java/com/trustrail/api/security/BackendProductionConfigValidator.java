@@ -37,6 +37,7 @@ public class BackendProductionConfigValidator {
     private final boolean allowSharedKeyInProduction;
     private final boolean allowPrivateEndpoints;
     private final boolean requirePeerIdentityBinding;
+    private final boolean beneficiarySyncSchedulerEnabled;
     private final RevocationMtlsSslContextFactory mtlsFactory;
     private final DecisionSigner decisionSigner;
     private final TenantDecisionSignerResolver signerResolver;
@@ -57,7 +58,7 @@ public class BackendProductionConfigValidator {
         this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
                 keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
                 signingKeyId, "env", requireHardwareBackedSigner, true, false,
-                false, true, mtlsFactory, decisionSigner, null);
+                false, true, true, mtlsFactory, decisionSigner, null);
     }
 
     public BackendProductionConfigValidator(
@@ -79,7 +80,7 @@ public class BackendProductionConfigValidator {
         this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
                 keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
                 signingKeyId, signingProviderType, requireHardwareBackedSigner,
-                false, true, allowPrivateEndpoints, requirePeerIdentityBinding,
+                false, true, allowPrivateEndpoints, requirePeerIdentityBinding, true,
                 mtlsFactory, decisionSigner, null);
     }
 
@@ -100,6 +101,7 @@ public class BackendProductionConfigValidator {
             @Value("${trustrail.authorization.signing.allow-shared-key-in-production:false}") boolean allowSharedKeyInProduction,
             @Value("${trustrail.gateway.egress.allow-private-endpoints:false}") boolean allowPrivateEndpoints,
             @Value("${trustrail.gateway.push-mtls.require-peer-identity-binding:false}") boolean requirePeerIdentityBinding,
+            @Value("${trustrail.gateway.beneficiary-sync.scheduler-enabled:false}") boolean beneficiarySyncSchedulerEnabled,
             @Nullable RevocationMtlsSslContextFactory mtlsFactory,
             @Nullable DecisionSigner decisionSigner,
             @Nullable TenantDecisionSignerResolver signerResolver) {
@@ -118,6 +120,7 @@ public class BackendProductionConfigValidator {
         this.allowSharedKeyInProduction = allowSharedKeyInProduction;
         this.allowPrivateEndpoints = allowPrivateEndpoints;
         this.requirePeerIdentityBinding = requirePeerIdentityBinding;
+        this.beneficiarySyncSchedulerEnabled = beneficiarySyncSchedulerEnabled;
         this.mtlsFactory = mtlsFactory;
         this.decisionSigner = decisionSigner;
         this.signerResolver = signerResolver;
@@ -151,6 +154,9 @@ public class BackendProductionConfigValidator {
         }
         if (!requirePeerIdentityBinding) {
             v.add("trustrail.gateway.push-mtls.require-peer-identity-binding must be true in production");
+        }
+        if (!beneficiarySyncSchedulerEnabled) {
+            v.add("trustrail.gateway.beneficiary-sync.scheduler-enabled must be true in production");
         }
         if (pushMtlsEnabled) {
             boolean hasStores = true;
