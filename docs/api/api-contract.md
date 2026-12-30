@@ -38,7 +38,12 @@ Base path: `/api/v1`. OpenAPI contract: `openapi.yaml`.
 | POST | `/suppliers` | Register supplier |
 | GET | `/suppliers/{supplierId}/bank-accounts` | List supplier bank accounts (fingerprints omitted) |
 | POST | `/suppliers/{id}/bank-accounts` | Add account fingerprint |
-| POST | `/bank-accounts/{id}/verify` | Finance-admin verification |
+| POST | `/bank-accounts/{id}/verify` | Finance-admin verification (enqueues signed `ACTIVE` sync with cooling-off; `paymentReady=false` until synced & cooled off) |
+| POST | `/bank-accounts/{id}/change` | Rotate/change supplier bank account (resets to `PENDING`, increments `accountVersion`, enqueues signed `PENDING` sync; `ADMIN`/`FINANCE`) |
+| POST | `/bank-accounts/{id}/revoke` | Permanently revoke supplier bank account (increments `accountVersion`, enqueues signed `REVOKED` sync; `ADMIN`/`FINANCE`) |
+| GET | `/bank-accounts/{id}/sync-status` | View payment readiness, `beneficiary_sync_outbox` records, and dead-letter count (`ADMIN`/`FINANCE`/`AUDITOR`) |
+| POST | `/beneficiary-sync/outbox/dispatch` | Manually dispatch due `PENDING` beneficiary-sync outbox records (`ADMIN`/`FINANCE`) |
+| POST | `/beneficiary-sync/outbox/{outboxId}/requeue` | Requeue a `DEAD_LETTER` beneficiary-sync outbox record (`ADMIN`) |
 | GET | `/mandates` | List mandates |
 | POST | `/mandates` | Create draft mandate |
 | GET | `/mandates/{id}` | Read mandate terms/status |

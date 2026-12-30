@@ -208,9 +208,71 @@ paths:
         - {$ref: '#/components/parameters/TenantId'}
         - {name: bankAccountId, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
-        '200': {description: Verified account reference, content: {application/json: {schema: {$ref: '#/components/schemas/BankAccount'}}}}
+        '200': {description: Verified account reference (paymentReady remains false until cooling-off expires and gateway acknowledges sync), content: {application/json: {schema: {$ref: '#/components/schemas/BankAccount'}}}}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /bank-accounts/{bankAccountId}/change:
+    post:
+      operationId: changeSupplierBankAccount
+      summary: Rotate/change a supplier bank account (resets to PENDING, increments accountVersion, clears cooling-off, enqueues signed PENDING sync)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: bankAccountId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/BankAccountChange'}}}
+      responses:
+        '200': {description: Updated bank account awaiting re-verification, content: {application/json: {schema: {$ref: '#/components/schemas/BankAccount'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /bank-accounts/{bankAccountId}/revoke:
+    post:
+      operationId: revokeSupplierBankAccount
+      summary: Permanently revoke a supplier bank account (increments accountVersion, enqueues signed REVOKED sync)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: bankAccountId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/BankAccountRevoke'}}}
+      responses:
+        '200': {description: Revoked bank account, content: {application/json: {schema: {$ref: '#/components/schemas/BankAccount'}}}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /bank-accounts/{bankAccountId}/sync-status:
+    get:
+      operationId: getBankAccountSyncStatus
+      summary: Retrieve bank account payment readiness and beneficiary-sync outbox entries
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: bankAccountId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Bank account status, outbox entries, and dead-letter count}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /beneficiary-sync/outbox/dispatch:
+    post:
+      operationId: dispatchBeneficiarySyncOutbox
+      summary: Manually dispatch due PENDING beneficiary-sync outbox records for the tenant (ADMIN/FINANCE)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+      responses:
+        '200': {description: Counts of attempted, sent, retried, and dead-lettered records}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /beneficiary-sync/outbox/{outboxId}/requeue:
+    post:
+      operationId: requeueBeneficiarySyncDeadLetter
+      summary: Requeue a DEAD_LETTER beneficiary-sync outbox record for retry (ADMIN)
+      parameters:
+        - {$ref: '#/components/parameters/TenantId'}
+        - {name: outboxId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Outbox record requeued to PENDING}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
   /mandates:
     get:
@@ -877,20 +939,40 @@ components:
         bankCountry: {type: string, pattern: '^[A-Z]{2}$'}
         currency: {type: string, pattern: '^[A-Z]{3}$'}
         evidenceReference: {type: string, maxLength: 500}
+    BankAccountChange:
+      type: object
+      required: [accountFingerprint, bankCountry, currency]
+      properties:
+        accountFingerprint: {type: string, maxLength: 128}
+        maskedAccount: {type: string, maxLength: 40}
+        bankCountry: {type: string, pattern: '^[A-Z]{2}$'}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        evidenceReference: {type: string, maxLength: 500}
+    BankAccountRevoke:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string, maxLength: 500}
     BankAccount:
       type: object
-      required: [id, supplierId, bankCountry, currency, verificationStatus, status, createdAt]
+      required: [id, supplierId, accountVersion, bankCountry, currency, verificationStatus, status, createdAt, syncStatus, paymentReady]
       properties:
         id: {type: string, format: uuid}
         supplierId: {type: string, format: uuid}
+        accountVersion: {type: integer, minimum: 1}
+        fingerprintKeyId: {type: string, nullable: true}
         maskedAccount: {type: string, nullable: true}
         bankCountry: {type: string, pattern: '^[A-Z]{2}$'}
         currency: {type: string, pattern: '^[A-Z]{3}$'}
         verificationStatus: {type: string, enum: [PENDING, VERIFIED, REJECTED]}
+        createdBy: {type: string, format: uuid, nullable: true}
         verifiedBy: {type: string, format: uuid, nullable: true}
         verifiedAt: {type: string, format: date-time, nullable: true}
+        activatesAt: {type: string, format: date-time, nullable: true}
         status: {type: string, enum: [ACTIVE, REVOKED]}
         createdAt: {type: string, format: date-time}
+        syncStatus: {type: string, enum: [PENDING_VERIFICATION, NO_GATEWAYS, PENDING, SYNCED, DEAD_LETTER, UNKNOWN]}
+        paymentReady: {type: boolean}
     MandateCreate:
       type: object
       required: [agentId, actionType, currency, maxAmount, maxPerTransaction, allowedSupplierIds, validFrom, expiresAt]
