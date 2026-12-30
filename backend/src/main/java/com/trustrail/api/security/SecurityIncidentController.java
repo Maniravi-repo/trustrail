@@ -32,7 +32,7 @@ public class SecurityIncidentController {
 
     public record TenantWebhookConfigRequest(
             @jakarta.validation.constraints.NotBlank String webhookUrl,
-            String hmacSecret,
+            @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(min = 16, max = 512) String hmacSecret,
             boolean enabled) { }
 
     @org.springframework.web.bind.annotation.PutMapping("/alerts/webhook")
@@ -51,6 +51,13 @@ public class SecurityIncidentController {
             @RequestHeader("X-Tenant-ID") UUID tenantId,
             @RequestParam(defaultValue = "25") int limit) {
         return webhookDispatcher.dispatchQueued(actorResolver.requireActor(tenantId), limit);
+    }
+
+    @PostMapping("/alerts/{alertId}/requeue")
+    public Map<String, Object> requeueAlert(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @PathVariable UUID alertId) {
+        return webhookDispatcher.requeueAlert(actorResolver.requireActor(tenantId), alertId);
     }
 
     @GetMapping("/incidents")

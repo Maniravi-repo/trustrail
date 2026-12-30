@@ -81,7 +81,11 @@ public class SecurityIncidentService {
         tenantContext.setTenant(actor.tenantId());
         actor.requireAnyRole("ADMIN", "FINANCE", "AUDITOR");
         return jdbcTemplate.queryForList("""
-                SELECT id, incident_id AS "incidentId", channel, payload, status, created_at AS "createdAt"
+                SELECT id, incident_id AS "incidentId", channel, payload, status,
+                       attempts, max_attempts AS "maxAttempts",
+                       next_attempt_at AS "nextAttemptAt", last_error AS "lastError",
+                       sent_at AS "sentAt", dead_lettered_at AS "deadLetteredAt",
+                       created_at AS "createdAt"
                 FROM security_alerts
                 WHERE tenant_id = ?
                 ORDER BY created_at DESC
