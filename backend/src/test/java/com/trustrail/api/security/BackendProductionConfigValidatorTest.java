@@ -208,6 +208,26 @@ class BackendProductionConfigValidatorTest {
                 () -> startContextWithSigner(noHeartbeat, hardwareSigner(pubB64))))
                 .contains("revocation-heartbeat.scheduler-enabled"));
 
+        // 8b4. Alerts scheduler, AES-256-GCM secret encryption key, and HMAC secret MUST be enforced in prod.
+        Map<String, Object> noAlertScheduler = new HashMap<>(valid);
+        noAlertScheduler.put("trustrail.alerts.scheduler-enabled", "false");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContextWithSigner(noAlertScheduler, hardwareSigner(pubB64))))
+                .contains("trustrail.alerts.scheduler-enabled"));
+
+        Map<String, Object> noAlertEncKey = new HashMap<>(valid);
+        noAlertEncKey.put("trustrail.alerts.secret-encryption-key-base64", "");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContextWithSigner(noAlertEncKey, hardwareSigner(pubB64))))
+                .contains("secret-encryption-key-base64"));
+
+        Map<String, Object> unsignedWebhook = new HashMap<>(valid);
+        unsignedWebhook.put("trustrail.alerts.webhook-url", "https://alerts.example/hook");
+        unsignedWebhook.put("trustrail.alerts.webhook-secret", "");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContextWithSigner(unsignedWebhook, hardwareSigner(pubB64))))
+                .contains("webhook-secret"));
+
         // 8c. Tenant KMS isolation mandatory in production unless explicitly opted into shared key.
         Map<String, Object> noIsolation = new HashMap<>(valid);
         noIsolation.put("trustrail.authorization.signing.require-tenant-isolated-keys", "false");
@@ -285,6 +305,9 @@ class BackendProductionConfigValidatorTest {
         props.put("trustrail.gateway.egress.allow-private-endpoints", "false");
         props.put("trustrail.gateway.beneficiary-sync.scheduler-enabled", "true");
         props.put("trustrail.gateway.revocation-heartbeat.scheduler-enabled", "true");
+        props.put("trustrail.alerts.scheduler-enabled", "true");
+        props.put("trustrail.alerts.secret-encryption-key-base64",
+                Base64.getEncoder().encodeToString("0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8)));
         props.put("trustrail.gateway.push-mtls.key-store-path", clientKs.toString());
         props.put("trustrail.gateway.push-mtls.key-store-password", PASSWORD);
         props.put("trustrail.gateway.push-mtls.trust-store-path", trustStore.toString());

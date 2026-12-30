@@ -49,10 +49,15 @@ public class SecurityAlertWebhookScheduler {
             try {
                 Map<String, Object> result = dispatcher.dispatchQueuedForTenant(tenantId, batchSize);
                 int sent = (Integer) result.getOrDefault("sent", 0);
-                int failed = (Integer) result.getOrDefault("failed", 0);
-                if (sent > 0 || failed > 0) {
-                    LOGGER.info("Security alert webhook scheduler tenant={} sent={} failed={}",
-                            tenantId, sent, failed);
+                int retrying = (Integer) result.getOrDefault("retrying", 0);
+                int deadLettered = (Integer) result.getOrDefault("deadLettered", 0);
+                if (sent > 0 || retrying > 0) {
+                    LOGGER.info("Security alert webhook scheduler tenant={} sent={} retrying={} deadLettered={}",
+                            tenantId, sent, retrying, deadLettered);
+                }
+                if (deadLettered > 0) {
+                    LOGGER.error("CRITICAL: security alert webhook scheduler moved {} alert(s) to DEAD_LETTER for tenant {}",
+                            deadLettered, tenantId);
                 }
             } catch (Exception exception) {
                 LOGGER.warn("Security alert webhook scheduler failed for tenant {} (continuing): {}",

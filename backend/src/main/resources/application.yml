@@ -49,6 +49,7 @@ trustrail:
     scheduler-enabled: ${TRUSTRAIL_ALERTS_SCHEDULER_ENABLED:false}
     poll-interval-ms: ${TRUSTRAIL_ALERTS_POLL_INTERVAL_MS:15000}
     batch-size: ${TRUSTRAIL_ALERTS_BATCH_SIZE:25}
+    secret-encryption-key-base64: ${TRUSTRAIL_ALERTS_SECRET_ENCRYPTION_KEY_BASE64:}
     webhook-url: ${TRUSTRAIL_ALERT_WEBHOOK_URL:}
     webhook-secret: ${TRUSTRAIL_ALERT_WEBHOOK_SECRET:}
   gateway:

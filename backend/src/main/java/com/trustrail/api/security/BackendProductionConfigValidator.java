@@ -39,6 +39,10 @@ public class BackendProductionConfigValidator {
     private final boolean requirePeerIdentityBinding;
     private final boolean beneficiarySyncSchedulerEnabled;
     private final boolean revocationHeartbeatSchedulerEnabled;
+    private final boolean alertsSchedulerEnabled;
+    private final String alertsEncryptionKeyBase64;
+    private final String alertsWebhookUrl;
+    private final String alertsWebhookSecret;
     private final RevocationMtlsSslContextFactory mtlsFactory;
     private final DecisionSigner decisionSigner;
     private final TenantDecisionSignerResolver signerResolver;
@@ -59,7 +63,9 @@ public class BackendProductionConfigValidator {
         this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
                 keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
                 signingKeyId, "env", requireHardwareBackedSigner, true, false,
-                false, true, true, true, mtlsFactory, decisionSigner, null);
+                false, true, true, true, true,
+                java.util.Base64.getEncoder().encodeToString(new byte[32]), "", "",
+                mtlsFactory, decisionSigner, null);
     }
 
     public BackendProductionConfigValidator(
@@ -81,7 +87,8 @@ public class BackendProductionConfigValidator {
         this(productionMode, pushAuthToken, pushMtlsEnabled, pushMtlsRequired,
                 keyStorePath, keyStorePassword, trustStorePath, trustStorePassword,
                 signingKeyId, signingProviderType, requireHardwareBackedSigner,
-                false, true, allowPrivateEndpoints, requirePeerIdentityBinding, true, true,
+                false, true, allowPrivateEndpoints, requirePeerIdentityBinding, true, true, true,
+                java.util.Base64.getEncoder().encodeToString(new byte[32]), "", "",
                 mtlsFactory, decisionSigner, null);
     }
 
@@ -104,6 +111,10 @@ public class BackendProductionConfigValidator {
             @Value("${trustrail.gateway.push-mtls.require-peer-identity-binding:false}") boolean requirePeerIdentityBinding,
             @Value("${trustrail.gateway.beneficiary-sync.scheduler-enabled:false}") boolean beneficiarySyncSchedulerEnabled,
             @Value("${trustrail.gateway.revocation-heartbeat.scheduler-enabled:false}") boolean revocationHeartbeatSchedulerEnabled,
+            @Value("${trustrail.alerts.scheduler-enabled:false}") boolean alertsSchedulerEnabled,
+            @Value("${trustrail.alerts.secret-encryption-key-base64:}") String alertsEncryptionKeyBase64,
+            @Value("${trustrail.alerts.webhook-url:}") String alertsWebhookUrl,
+            @Value("${trustrail.alerts.webhook-secret:}") String alertsWebhookSecret,
             @Nullable RevocationMtlsSslContextFactory mtlsFactory,
             @Nullable DecisionSigner decisionSigner,
             @Nullable TenantDecisionSignerResolver signerResolver) {
@@ -124,6 +135,10 @@ public class BackendProductionConfigValidator {
         this.requirePeerIdentityBinding = requirePeerIdentityBinding;
         this.beneficiarySyncSchedulerEnabled = beneficiarySyncSchedulerEnabled;
         this.revocationHeartbeatSchedulerEnabled = revocationHeartbeatSchedulerEnabled;
+        this.alertsSchedulerEnabled = alertsSchedulerEnabled;
+        this.alertsEncryptionKeyBase64 = alertsEncryptionKeyBase64;
+        this.alertsWebhookUrl = alertsWebhookUrl;
+        this.alertsWebhookSecret = alertsWebhookSecret;
         this.mtlsFactory = mtlsFactory;
         this.decisionSigner = decisionSigner;
         this.signerResolver = signerResolver;
@@ -163,6 +178,31 @@ public class BackendProductionConfigValidator {
         }
         if (!revocationHeartbeatSchedulerEnabled) {
             v.add("trustrail.gateway.revocation-heartbeat.scheduler-enabled must be true in production");
+        }
+        if (!alertsSchedulerEnabled) {
+            v.add("trustrail.alerts.scheduler-enabled must be true in production");
+        }
+        if (isBlank(alertsEncryptionKeyBase64)) {
+            v.add("trustrail.alerts.secret-encryption-key-base64 (32-byte AES-256-GCM key) must be configured in production");
+        } else {
+            try {
+                byte[] decoded = java.util.Base64.getDecoder().decode(alertsEncryptionKeyBase64.trim());
+                if (decoded.length != 32) {
+                    v.add("trustrail.alerts.secret-encryption-key-base64 must decode to exactly 32 bytes");
+                }
+            } catch (IllegalArgumentException exception) {
+                v.add("trustrail.alerts.secret-encryption-key-base64 must be valid base64");
+            }
+        }
+        if (!isBlank(alertsWebhookUrl)) {
+            if (!alertsWebhookUrl.trim().toLowerCase(java.util.Locale.ROOT).startsWith("https://")) {
+                v.add("trustrail.alerts.webhook-url must use https:// in production");
+            }
+            if (isBlank(alertsWebhookSecret)
+                    || alertsWebhookSecret.trim().length() < SecurityAlertWebhookDispatcher.MIN_HMAC_SECRET_LENGTH) {
+                v.add("trustrail.alerts.webhook-secret must be non-blank and at least "
+                        + SecurityAlertWebhookDispatcher.MIN_HMAC_SECRET_LENGTH + " characters when webhook-url is set");
+            }
         }
         if (pushMtlsEnabled) {
             boolean hasStores = true;
