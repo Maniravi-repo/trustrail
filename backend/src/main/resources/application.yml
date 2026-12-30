@@ -48,6 +48,9 @@ trustrail:
     webhook-secret: ${TRUSTRAIL_ALERT_WEBHOOK_SECRET:}
   gateway:
     push-auth-token: ${TRUSTRAIL_GATEWAY_PUSH_AUTH_TOKEN:}
+    revocation-heartbeat:
+      scheduler-enabled: ${TRUSTRAIL_GATEWAY_REVOCATION_HEARTBEAT_SCHEDULER_ENABLED:false}
+      interval-ms: ${TRUSTRAIL_GATEWAY_REVOCATION_HEARTBEAT_INTERVAL_MS:10000}
     beneficiary-sync:
       scheduler-enabled: ${TRUSTRAIL_BENEFICIARY_SYNC_SCHEDULER_ENABLED:false}
       poll-interval-ms: ${TRUSTRAIL_BENEFICIARY_SYNC_POLL_INTERVAL_MS:10000}

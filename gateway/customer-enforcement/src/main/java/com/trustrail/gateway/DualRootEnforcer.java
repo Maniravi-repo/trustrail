@@ -41,6 +41,9 @@ public class DualRootEnforcer {
     private final String expectedTenantId;
     private final String expectedCloudKeyId;
     private final String cloudPublicKeyX509Base64;
+    private final Map<String, String> pinnedCloudKeys;
+    private final java.util.Set<String> allowedSupplierIds;
+    private final java.util.Set<String> allowedBeneficiaryFingerprints;
     private final BigDecimal maxSinglePayment;
     private final GatewayModels.SpendingCeilingPolicy ceilingPolicy;
     private final String ceilingCurrency;
@@ -48,6 +51,33 @@ public class DualRootEnforcer {
     private final long maxRevocationStalenessSeconds;
     private final boolean requireCloudSync;
     private final AtomicReference<Instant> lastRevocationSyncAt = new AtomicReference<>(Instant.EPOCH);
+
+    public DualRootEnforcer(
+            GatewaySigningProvider localSigner,
+            ExecutionLedger ledger,
+            FinanceConnector connector,
+            CloudControlPlaneClient cloudClient,
+            ConfirmationOutbox outbox,
+            OutboxWorker outboxWorker,
+            ObjectMapper objectMapper,
+            String gatewayId,
+            String expectedIssuer,
+            String expectedTenantId,
+            String expectedCloudKeyId,
+            String cloudPublicKeyX509Base64,
+            BigDecimal maxSinglePayment,
+            BigDecimal dailyCeiling,
+            BigDecimal entityDailyCeiling,
+            BigDecimal tenantDailyCeiling,
+            String ceilingCurrency,
+            long maxTokenTtlSeconds,
+            long maxRevocationStalenessSeconds,
+            boolean requireCloudSync) {
+        this(localSigner, ledger, connector, cloudClient, outbox, outboxWorker, objectMapper,
+                gatewayId, expectedIssuer, expectedTenantId, expectedCloudKeyId, cloudPublicKeyX509Base64,
+                "", "", "", maxSinglePayment, dailyCeiling, entityDailyCeiling, tenantDailyCeiling,
+                ceilingCurrency, maxTokenTtlSeconds, maxRevocationStalenessSeconds, requireCloudSync);
+    }
 
     @Autowired
     public DualRootEnforcer(
@@ -63,6 +93,9 @@ public class DualRootEnforcer {
             @Value("${trustrail.gateway.expected-tenant-id:}") String expectedTenantId,
             @Value("${trustrail.gateway.expected-cloud-key-id:}") String expectedCloudKeyId,
             @Value("${trustrail.gateway.cloud-public-key-x509-base64:}") String cloudPublicKeyX509Base64,
+            @Value("${trustrail.gateway.cloud-public-keys-json:}") String cloudPublicKeysJson,
+            @Value("${trustrail.gateway.allowed-supplier-ids:}") String allowedSupplierIdsCsv,
+            @Value("${trustrail.gateway.allowed-beneficiary-fingerprints:}") String allowedBeneficiaryFingerprintsCsv,
             @Value("${trustrail.gateway.max-single-payment:5000.00}") BigDecimal maxSinglePayment,
             @Value("${trustrail.gateway.daily-ceiling:25000.00}") BigDecimal dailyCeiling,
             @Value("${trustrail.gateway.entity-daily-ceiling:25000.00}") BigDecimal entityDailyCeiling,
@@ -83,6 +116,9 @@ public class DualRootEnforcer {
         this.expectedTenantId = expectedTenantId;
         this.expectedCloudKeyId = expectedCloudKeyId;
         this.cloudPublicKeyX509Base64 = cloudPublicKeyX509Base64;
+        this.pinnedCloudKeys = buildPinnedCloudKeys(objectMapper, cloudPublicKeysJson, expectedCloudKeyId, cloudPublicKeyX509Base64);
+        this.allowedSupplierIds = parseCsvSet(allowedSupplierIdsCsv);
+        this.allowedBeneficiaryFingerprints = parseCsvSet(allowedBeneficiaryFingerprintsCsv);
         this.maxSinglePayment = maxSinglePayment;
         this.ceilingPolicy = new GatewayModels.SpendingCeilingPolicy(
                 dailyCeiling, entityDailyCeiling, tenantDailyCeiling);
@@ -92,8 +128,88 @@ public class DualRootEnforcer {
         this.requireCloudSync = requireCloudSync;
     }
 
-    public GatewayModels.LedgerEntry verifyAndExecute(GatewayModels.ExecutePaymentRequest request) {
+    private static Map<String, String> buildPinnedCloudKeys(
+            ObjectMapper objectMapper, String keysJson, String singleKid, String singleKey) {
+        Map<String, String> keys = new java.util.LinkedHashMap<>();
+        if (keysJson != null && !keysJson.isBlank()) {
+            try {
+                JsonNode node = objectMapper.readTree(keysJson);
+                if (!node.isObject()) {
+                    throw new IllegalArgumentException("cloud-public-keys-json must be a JSON object mapping kid -> x509Base64");
+                }
+                node.fields().forEachRemaining(entry -> {
+                    String kid = entry.getKey() == null ? "" : entry.getKey().trim();
+                    String pub = entry.getValue().isTextual() ? entry.getValue().asText().trim() : "";
+                    if (kid.isBlank() || pub.isBlank()) {
+                        throw new IllegalArgumentException("cloud-public-keys-json contains blank kid or public key");
+                    }
+                    keys.put(kid, pub);
+                });
+            } catch (IllegalArgumentException exception) {
+                throw exception;
+            } catch (Exception exception) {
+                throw new IllegalArgumentException("Invalid cloud-public-keys-json: " + exception.getMessage(), exception);
+            }
+        }
+        if (singleKey != null && !singleKey.isBlank() && singleKid != null && !singleKid.isBlank()) {
+            String trimmedKid = singleKid.trim();
+            String trimmedPub = singleKey.trim();
+            String existing = keys.get(trimmedKid);
+            if (existing != null && !existing.equals(trimmedPub)) {
+                throw new IllegalArgumentException(
+                        "Conflicting cloud public key configured for kid=" + trimmedKid);
+            }
+            keys.put(trimmedKid, trimmedPub);
+        }
+        return Map.copyOf(keys);
+    }
+
+    private static java.util.Set<String> parseCsvSet(String csv) {
+        if (csv == null || csv.isBlank()) {
+            return java.util.Set.of();
+        }
+        java.util.Set<String> set = new java.util.LinkedHashSet<>();
+        for (String item : csv.split(",")) {
+            String trimmed = item.trim();
+            if (!trimmed.isEmpty()) {
+                set.add(trimmed);
+            }
+        }
+        return java.util.Set.copyOf(set);
+    }
+
+    private boolean hasCloudKeysConfigured() {
+        return !pinnedCloudKeys.isEmpty()
+                || (cloudPublicKeyX509Base64 != null && !cloudPublicKeyX509Base64.isBlank());
+    }
+
+    private String resolvePinnedCloudKey(String kid, String context) {
+        if (kid == null || kid.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, context + " missing kid");
+        }
+        String trimmedKid = kid.trim();
+        if (!pinnedCloudKeys.isEmpty()) {
+            String mapped = pinnedCloudKeys.get(trimmedKid);
+            if (mapped == null) {
+                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
+                        context + " signing key ID (kid) is not pinned on this gateway");
+            }
+            return mapped;
+        }
+        if (expectedCloudKeyId != null && !expectedCloudKeyId.isBlank()
+                && !expectedCloudKeyId.equals(trimmedKid)) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
+                    context + " signing key ID (kid) is not pinned on this gateway");
+        }
         if (cloudPublicKeyX509Base64 == null || cloudPublicKeyX509Base64.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Gateway cloud public key is not configured (failing closed)");
+        }
+        return cloudPublicKeyX509Base64;
+    }
+
+    public GatewayModels.LedgerEntry verifyAndExecute(GatewayModels.ExecutePaymentRequest request) {
+        if (!hasCloudKeysConfigured()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "Gateway cloud public key is not configured (failing closed)");
         }
@@ -167,15 +283,21 @@ public class DualRootEnforcer {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "Envelope integrationId does not match this gateway");
         }
+        // F-02 defense-in-depth: enforce optional customer-local supplier/beneficiary allowlists
+        // so even a compromised cloud signing key cannot route funds to an unapproved account.
+        if (!allowedSupplierIds.isEmpty() && !allowedSupplierIds.contains(envSupplierId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Supplier is not in customer-local gateway allowlist");
+        }
+        if (!allowedBeneficiaryFingerprints.isEmpty()
+                && !allowedBeneficiaryFingerprints.contains(envBeneficiaryFingerprint)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Beneficiary fingerprint is not in customer-local gateway allowlist");
+        }
 
-        // 2. Verify cloud JWT header (alg, typ, kid) and Ed25519 signature.
+        // 2. Verify cloud JWT header (alg, typ, kid) and Ed25519 signature against pinned key ring (F-21).
         VerifiedToken verified = verifyCloudToken(request.authorizationToken());
         JsonNode claims = verified.claims();
-        if (expectedCloudKeyId != null && !expectedCloudKeyId.isBlank()
-                && !expectedCloudKeyId.equals(verified.kid())) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
-                    "Cloud signing key ID (kid) is not pinned on this gateway");
-        }
 
         // 3. Verify all pinned identity, scope, and policy claims.
         String issuer = requireNonBlankClaim(claims, "iss");
@@ -415,7 +537,7 @@ public class DualRootEnforcer {
     }
 
     public GatewayModels.BeneficiaryAckResponse applyBeneficiaryUpdate(GatewayModels.BeneficiaryStatusUpdateRequest request) {
-        if (cloudPublicKeyX509Base64 == null || cloudPublicKeyX509Base64.isBlank()) {
+        if (!hasCloudKeysConfigured()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "Gateway cloud public key is not configured (failing closed)");
         }
@@ -445,18 +567,14 @@ public class DualRootEnforcer {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
                     "Beneficiary update status must be ACTIVE, PENDING, or REVOKED");
         }
-        if (expectedCloudKeyId != null && !expectedCloudKeyId.isBlank()
-                && !expectedCloudKeyId.equals(request.keyId().trim())) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
-                    "Beneficiary update signing key ID (kid) is not pinned on this gateway");
-        }
+        String pinnedKey = resolvePinnedCloudKey(request.keyId(), "Beneficiary update");
         String canonical = canonicalBeneficiaryUpdateInput(
                 request.gatewayId().trim(), request.tenantId().trim(), request.supplierId().trim(),
                 request.bankAccountId().trim(), request.accountFingerprint().trim(),
                 request.accountVersion(), normalizedStatus,
                 request.activatesAtEpochSeconds(), request.updatedAtEpochSeconds());
         if (!GatewaySigner.verifyEd25519(
-                cloudPublicKeyX509Base64,
+                pinnedKey,
                 canonical.getBytes(StandardCharsets.UTF_8),
                 request.signature().trim())) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
@@ -506,11 +624,9 @@ public class DualRootEnforcer {
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Cloud token header must be EdDSA JWT");
             }
             String kid = header.path("kid").asText("");
-            if (kid.isBlank()) {
-                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Cloud token header missing kid");
-            }
+            String pinnedKey = resolvePinnedCloudKey(kid, "Cloud token");
             byte[] signingInput = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
-            if (!GatewaySigner.verifyEd25519(cloudPublicKeyX509Base64, signingInput, parts[2])) {
+            if (!GatewaySigner.verifyEd25519(pinnedKey, signingInput, parts[2])) {
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid cloud token signature");
             }
             JsonNode claims = objectMapper.readTree(Base64.getUrlDecoder().decode(parts[1]));

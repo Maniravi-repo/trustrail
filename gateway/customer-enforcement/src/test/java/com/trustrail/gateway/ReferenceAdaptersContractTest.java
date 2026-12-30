@@ -135,6 +135,9 @@ class ReferenceAdaptersContractTest {
             props.put("trustrail.gateway.allow-ephemeral-signing-key", "false");
             props.put("trustrail.gateway.require-cloud-sync", "true");
             props.put("trustrail.gateway.cloud-base-url", "https://cloud.trustrail.example");
+            props.put("trustrail.gateway.cloud-oauth-token-url", "https://auth.trustrail.example/token");
+            props.put("trustrail.gateway.cloud-oauth-client-id", "gw-prod-client");
+            props.put("trustrail.gateway.cloud-oauth-client-secret", "gw-prod-secret");
             props.put("trustrail.gateway.cloud-public-key-x509-base64", "cloud-pub");
             props.put("trustrail.gateway.expected-issuer", "trustrail-prod");
             props.put("trustrail.gateway.expected-tenant-id", "tenant-prod");

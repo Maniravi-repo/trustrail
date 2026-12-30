@@ -42,6 +42,7 @@ public class EmergencyLockdownService {
         int affected;
         String targetRef;
         UUID resourceId;
+        long revokedMandateEpoch = 0L;
 
         switch (request.targetType()) {
             case "TENANT" -> {
@@ -76,11 +77,21 @@ public class EmergencyLockdownService {
             }
             case "MANDATE" -> {
                 UUID mandateId = requireTargetId(request.targetId(), "MANDATE");
-                affected = jdbcTemplate.update("""
+                java.util.List<Long> epochs = jdbcTemplate.query("""
                         UPDATE mandates
                         SET status = 'REVOKED', revocation_epoch = revocation_epoch + 1
                         WHERE tenant_id = ? AND id = ? AND status = 'ACTIVE'
-                        """, actor.tenantId(), mandateId);
+                        RETURNING revocation_epoch
+                        """, (rs, rowNum) -> rs.getLong("revocation_epoch"), actor.tenantId(), mandateId);
+                affected = epochs.size();
+                if (!epochs.isEmpty()) {
+                    revokedMandateEpoch = epochs.getFirst();
+                } else {
+                    Long existingEpoch = jdbcTemplate.queryForList("""
+                            SELECT revocation_epoch FROM mandates WHERE tenant_id = ? AND id = ?
+                            """, Long.class, actor.tenantId(), mandateId).stream().findFirst().orElse(0L);
+                    revokedMandateEpoch = existingEpoch == null ? 0L : existingEpoch;
+                }
                 targetRef = mandateId.toString();
                 resourceId = mandateId;
             }
@@ -131,7 +142,7 @@ public class EmergencyLockdownService {
                 actor.tenantId(),
                 newTenantEpoch == null ? 1L : newTenantEpoch,
                 "MANDATE".equals(request.targetType()) ? targetRef : null,
-                0L);
+                "MANDATE".equals(request.targetType()) ? revokedMandateEpoch : 0L);
 
         return new EmergencyFreezeResponse(
                 request.targetType(), targetRef,

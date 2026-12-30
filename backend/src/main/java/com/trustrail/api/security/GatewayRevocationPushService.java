@@ -115,6 +115,22 @@ public class GatewayRevocationPushService {
         return builder.build();
     }
 
+    /**
+     * Pushes a signed-context revocation heartbeat carrying the tenant's current
+     * {@code revocation_epoch} so active customer gateways refresh their staleness
+     * clock even during idle periods with no new lock/revoke events (N-01).
+     */
+    public int pushHeartbeat(UUID tenantId) {
+        if (gatewayAuthToken.isBlank() || jdbcTemplate == null) {
+            return 0;
+        }
+        Long tenantEpoch = jdbcTemplate.queryForObject(
+                "SELECT revocation_epoch FROM tenants WHERE id = ?",
+                Long.class, tenantId);
+        long epoch = tenantEpoch == null || tenantEpoch <= 0 ? 1L : tenantEpoch;
+        return pushRevocation(tenantId, epoch, null, 0L);
+    }
+
     public int pushRevocation(UUID tenantId, long tenantEpoch, String mandateId, long mandateEpoch) {
         if (gatewayAuthToken.isBlank()) {
             return 0;

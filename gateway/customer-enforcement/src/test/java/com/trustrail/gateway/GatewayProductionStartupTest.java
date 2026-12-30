@@ -187,6 +187,17 @@ class GatewayProductionStartupTest {
         Map<String, Object> expired = new HashMap<>(validProps);
         expired.put("trustrail.gateway.mtls.key-store-path", expiredKs.toString());
         assertThrows(BeanCreationException.class, () -> startContext(expired, ProductionAdaptersConfig.class));
+
+        // 5. Production startup MUST fail if OAuth2 client_credentials are missing or non-HTTPS (N-02).
+        Map<String, Object> noOAuth = new HashMap<>(validProps);
+        noOAuth.put("trustrail.gateway.cloud-oauth-token-url", "");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(noOAuth, ProductionAdaptersConfig.class))).contains("OAuth2"));
+
+        Map<String, Object> httpOAuth = new HashMap<>(validProps);
+        httpOAuth.put("trustrail.gateway.cloud-oauth-token-url", "http://auth.trustrail.example/token");
+        assertTrue(rootMessage(assertThrows(BeanCreationException.class,
+                () -> startContext(httpOAuth, ProductionAdaptersConfig.class))).contains("OAuth2"));
     }
 
     @Test
@@ -335,6 +346,9 @@ class GatewayProductionStartupTest {
         props.put("trustrail.gateway.allow-ephemeral-signing-key", "false");
         props.put("trustrail.gateway.require-cloud-sync", "true");
         props.put("trustrail.gateway.cloud-base-url", "https://cloud.trustrail.example");
+        props.put("trustrail.gateway.cloud-oauth-token-url", "https://auth.trustrail.example/token");
+        props.put("trustrail.gateway.cloud-oauth-client-id", "gw-prod-client");
+        props.put("trustrail.gateway.cloud-oauth-client-secret", "gw-prod-secret");
         props.put("trustrail.gateway.cloud-public-key-x509-base64", "pubkey-base64");
         props.put("trustrail.gateway.expected-issuer", "trustrail-prod");
         props.put("trustrail.gateway.expected-tenant-id", "tenant-prod");
