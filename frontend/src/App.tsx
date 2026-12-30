@@ -11,7 +11,7 @@ import {
   type PolicySetResponse,
   type SupplierResponse,
 } from './lib/api';
-import type { Session } from './lib/auth';
+import { completePkceCallback, type Session } from './lib/auth';
 import { ApprovalsView } from './components/ApprovalsView';
 import { AuditReceiptsView } from './components/AuditReceiptsView';
 import {
@@ -145,6 +145,19 @@ export default function App() {
       setLoadError(message);
     }
   }, [session, handleUnauthorized]);
+
+  useEffect(() => {
+    void completePkceCallback()
+      .then((completed) => {
+        if (completed) {
+          setSession(completed);
+          setTab('overview');
+        }
+      })
+      .catch((err) => {
+        setLoadError(err instanceof Error ? err.message : 'SSO sign-in failed.');
+      });
+  }, []);
 
   useEffect(() => {
     if (session) {

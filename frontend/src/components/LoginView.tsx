@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { DEFAULT_TENANT_ID, LOCAL_USERS, signInWithKeycloak, type Session } from '../lib/auth';
+import { DEFAULT_TENANT_ID, LOCAL_USERS, startPkceLogin, type Session } from '../lib/auth';
 import { IconCheckCircle, IconFingerprint, IconLock, IconServer, IconShield } from './Icons';
 
 interface LoginViewProps {
@@ -17,9 +17,8 @@ const ROLE_META: Record<string, { title: string; subtitle: string }> = {
   },
 };
 
-export function LoginView({ onAuthenticated }: LoginViewProps) {
+export function LoginView({ onAuthenticated: _onAuthenticated }: LoginViewProps) {
   const [username, setUsername] = useState<string>(LOCAL_USERS[0].username);
-  const [password, setPassword] = useState('');
   const [tenantId, setTenantId] = useState(DEFAULT_TENANT_ID);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -30,12 +29,9 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
     setLoading(true);
     setError(null);
     try {
-      const session = await signInWithKeycloak(username.trim(), password, tenantId.trim());
-      setPassword('');
-      onAuthenticated(session);
+      await startPkceLogin(tenantId.trim(), username.trim());
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in.');
-    } finally {
+      setError(err instanceof Error ? err.message : 'Unable to start SSO sign-in.');
       setLoading(false);
     }
   }
@@ -126,7 +122,7 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
 
           <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div className="field">
-              <label>Workspace Role (Separation of Duties)</label>
+              <label>Workspace Role Hint (Separation of Duties)</label>
               <div className="role-grid">
                 {LOCAL_USERS.map((user) => {
                   const meta = ROLE_META[user.username] ?? { title: user.label, subtitle: user.username };
@@ -146,17 +142,9 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
               </div>
             </div>
 
-            <div className="field">
-              <label htmlFor="login-password">Password</label>
-              <input
-                id="login-password"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter local Keycloak password"
-                required
-              />
+            <div style={{ fontSize: 12.5, color: 'var(--text-subtle)', lineHeight: 1.5 }}>
+              Sign-in uses <strong>OAuth 2.0 Authorization Code + PKCE (S256)</strong> with your
+              configured OIDC identity provider. Your password is never entered into TrustRail.
             </div>
 
             <button
@@ -188,7 +176,7 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
               disabled={loading}
               style={{ marginTop: 4, padding: '11px 16px', fontSize: 14 }}
             >
-              {loading ? 'Signing in…' : `Sign in as ${username}`}
+              {loading ? 'Redirecting to SSO…' : `Continue with SSO (PKCE) as ${username}`}
             </button>
           </form>
 

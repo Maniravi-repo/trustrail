@@ -155,6 +155,93 @@ public class ReconciliationService {
                 matched, unmatched, mismatched, createdEvents);
     }
 
+    @Transactional
+    public Map<String, Object> requestRailReset(
+            TenantActor actor, String rawRail, String reason, String evidenceRef) {
+        tenantContext.setTenant(actor.tenantId());
+        actor.requireAnyRole("ADMIN", "FINANCE");
+        String rail = rawRail.trim().toUpperCase(java.util.Locale.ROOT);
+        if (reason == null || reason.isBlank() || evidenceRef == null || evidenceRef.isBlank()) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST, "reason and evidenceRef are required");
+        }
+        ReconciliationRepository.FeedState state = repository.findFeedForUpdate(actor.tenantId(), rail)
+                .orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.NOT_FOUND, "Reconciliation rail not found"));
+        if (!"FAILED".equals(state.feedHealth())) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.CONFLICT, "Only FAILED reconciliation rails can be reset");
+        }
+        UUID requestId = repository.insertResetRequest(
+                actor.tenantId(), rail, reason.trim(), evidenceRef.trim(), actor.userId());
+        auditChainWriter.append(actor.tenantId(), actor.userId(),
+                "RECONCILIATION_FEED_RESET_REQUESTED", "TENANT", actor.tenantId(),
+                Map.of("requestId", requestId, "rail", rail,
+                        "reason", reason.trim(), "evidenceRef", evidenceRef.trim()));
+        return Map.of(
+                "requestId", requestId,
+                "rail", rail,
+                "status", "PENDING_APPROVAL",
+                "requestedBy", actor.userId(),
+                "evidenceRef", evidenceRef.trim());
+    }
+
+    @Transactional
+    public Map<String, Object> approveRailReset(
+            TenantActor actor, String rawRail, UUID requestId, String decisionNote) {
+        tenantContext.setTenant(actor.tenantId());
+        actor.requireAnyRole("ADMIN", "FINANCE");
+        String rail = rawRail.trim().toUpperCase(java.util.Locale.ROOT);
+        Map<String, Object> req = repository.findResetRequestForUpdate(actor.tenantId(), rail, requestId)
+                .orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.NOT_FOUND, "Reset request not found"));
+        if (!"PENDING_APPROVAL".equals(req.get("status"))) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.CONFLICT, "Reset request is not pending approval");
+        }
+        UUID requestedBy = (UUID) req.get("requestedBy");
+        if (actor.userId().equals(requestedBy)) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.FORBIDDEN,
+                    "A second distinct authenticated approver is required to reset a FAILED rail (F-22)");
+        }
+        repository.approveResetRequest(actor.tenantId(), requestId, actor.userId(),
+                decisionNote == null ? "" : decisionNote.trim());
+        repository.markFeedHealthy(actor.tenantId(), rail);
+        auditChainWriter.append(actor.tenantId(), actor.userId(),
+                "RECONCILIATION_FEED_RESET_APPROVED", "TENANT", actor.tenantId(),
+                Map.of("requestId", requestId, "rail", rail,
+                        "requestedBy", requestedBy, "approvedBy", actor.userId(),
+                        "decisionNote", decisionNote == null ? "" : decisionNote.trim()));
+        return Map.of(
+                "requestId", requestId,
+                "rail", rail,
+                "status", "APPROVED",
+                "feedHealth", "HEALTHY",
+                "requestedBy", requestedBy,
+                "approvedBy", actor.userId());
+    }
+
+    @Transactional
+    public Map<String, Object> rejectRailReset(
+            TenantActor actor, String rawRail, UUID requestId, String decisionNote) {
+        tenantContext.setTenant(actor.tenantId());
+        actor.requireAnyRole("ADMIN", "FINANCE");
+        String rail = rawRail.trim().toUpperCase(java.util.Locale.ROOT);
+        int updated = repository.rejectResetRequest(
+                actor.tenantId(), rail, requestId, actor.userId(),
+                decisionNote == null ? "" : decisionNote.trim());
+        if (updated == 0) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.NOT_FOUND, "Pending reset request not found");
+        }
+        auditChainWriter.append(actor.tenantId(), actor.userId(),
+                "RECONCILIATION_FEED_RESET_REJECTED", "TENANT", actor.tenantId(),
+                Map.of("requestId", requestId, "rail", rail,
+                        "decisionNote", decisionNote == null ? "" : decisionNote.trim()));
+        return Map.of("requestId", requestId, "rail", rail, "status", "REJECTED");
+    }
+
     @Transactional(readOnly = true)
     public Map<String, Object> status(TenantActor actor, int limit) {
         tenantContext.setTenant(actor.tenantId());

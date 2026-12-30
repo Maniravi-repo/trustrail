@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -118,6 +119,54 @@ public class ReconciliationRepository {
                 rs.getString("classification"),
                 rs.getObject("matched_decision_id", UUID.class),
                 rs.getString("detail")), tenantId, limit);
+    }
+
+    public UUID insertResetRequest(
+            UUID tenantId, String rail, String reason, String evidenceRef, UUID requestedBy) {
+        return jdbcTemplate.queryForObject("""
+                INSERT INTO reconciliation_feed_reset_requests (
+                    tenant_id, rail, reason, evidence_ref, requested_by
+                ) VALUES (?, ?, ?, ?, ?)
+                RETURNING id
+                """, UUID.class, tenantId, rail, reason, evidenceRef, requestedBy);
+    }
+
+    public Optional<Map<String, Object>> findResetRequestForUpdate(UUID tenantId, String rail, UUID requestId) {
+        List<Map<String, Object>> rows = jdbcTemplate.query("""
+                SELECT id, rail, requested_by, status
+                FROM reconciliation_feed_reset_requests
+                WHERE tenant_id = ? AND rail = ? AND id = ?
+                FOR UPDATE
+                """, (rs, n) -> Map.of(
+                "id", rs.getObject("id", UUID.class),
+                "rail", rs.getString("rail"),
+                "requestedBy", rs.getObject("requested_by", UUID.class),
+                "status", rs.getString("status")), tenantId, rail, requestId);
+        return rows.stream().findFirst();
+    }
+
+    public void approveResetRequest(UUID tenantId, UUID requestId, UUID approvedBy, String decisionNote) {
+        jdbcTemplate.update("""
+                UPDATE reconciliation_feed_reset_requests
+                SET status = 'APPROVED', approved_by = ?, decision_note = ?, decided_at = now()
+                WHERE tenant_id = ? AND id = ? AND status = 'PENDING_APPROVAL'
+                """, approvedBy, decisionNote, tenantId, requestId);
+    }
+
+    public int rejectResetRequest(UUID tenantId, String rail, UUID requestId, UUID rejectedBy, String decisionNote) {
+        return jdbcTemplate.update("""
+                UPDATE reconciliation_feed_reset_requests
+                SET status = 'REJECTED', approved_by = ?, decision_note = ?, decided_at = now()
+                WHERE tenant_id = ? AND rail = ? AND id = ? AND status = 'PENDING_APPROVAL'
+                """, rejectedBy, decisionNote, tenantId, rail, requestId);
+    }
+
+    public void markFeedHealthy(UUID tenantId, String rail) {
+        jdbcTemplate.update("""
+                UPDATE reconciliation_feeds
+                SET feed_health = 'HEALTHY', updated_at = now()
+                WHERE tenant_id = ? AND rail = ?
+                """, tenantId, rail);
     }
 
     public boolean isRailFeedHealthy(UUID tenantId, String rail) {
