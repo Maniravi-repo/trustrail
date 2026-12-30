@@ -35,6 +35,44 @@ public class ReconciliationController {
         return reconciliationService.ingestBankFeed(actor, request);
     }
 
+    public record RailResetCreateRequest(
+            @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max = 500) String reason,
+            @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max = 250) String evidenceRef) { }
+
+    public record RailResetDecisionRequest(
+            @jakarta.validation.constraints.Size(max = 500) String decisionNote) { }
+
+    @PostMapping("/feeds/{rail}/reset-requests")
+    public Map<String, Object> requestRailReset(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @org.springframework.web.bind.annotation.PathVariable String rail,
+            @Valid @RequestBody RailResetCreateRequest request) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        return reconciliationService.requestRailReset(actor, rail, request.reason(), request.evidenceRef());
+    }
+
+    @PostMapping("/feeds/{rail}/reset-requests/{requestId}/approve")
+    public Map<String, Object> approveRailReset(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @org.springframework.web.bind.annotation.PathVariable String rail,
+            @org.springframework.web.bind.annotation.PathVariable UUID requestId,
+            @Valid @RequestBody(required = false) RailResetDecisionRequest request) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        return reconciliationService.approveRailReset(
+                actor, rail, requestId, request == null ? "" : request.decisionNote());
+    }
+
+    @PostMapping("/feeds/{rail}/reset-requests/{requestId}/reject")
+    public Map<String, Object> rejectRailReset(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @org.springframework.web.bind.annotation.PathVariable String rail,
+            @org.springframework.web.bind.annotation.PathVariable UUID requestId,
+            @Valid @RequestBody(required = false) RailResetDecisionRequest request) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        return reconciliationService.rejectRailReset(
+                actor, rail, requestId, request == null ? "" : request.decisionNote());
+    }
+
     @GetMapping("/status")
     public Map<String, Object> status(
             @RequestHeader("X-Tenant-ID") UUID tenantId,

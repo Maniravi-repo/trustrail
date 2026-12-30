@@ -30,6 +30,22 @@ public class SecurityIncidentController {
         this.webhookDispatcher = webhookDispatcher;
     }
 
+    public record TenantWebhookConfigRequest(
+            @jakarta.validation.constraints.NotBlank String webhookUrl,
+            String hmacSecret,
+            boolean enabled) { }
+
+    @org.springframework.web.bind.annotation.PutMapping("/alerts/webhook")
+    public Map<String, Object> configureWebhook(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @jakarta.validation.Valid @RequestBody TenantWebhookConfigRequest request) {
+        return webhookDispatcher.configureTenantWebhook(
+                actorResolver.requireActor(tenantId),
+                request.webhookUrl(),
+                request.hmacSecret(),
+                request.enabled());
+    }
+
     @PostMapping("/alerts/dispatch")
     public Map<String, Object> dispatchAlerts(
             @RequestHeader("X-Tenant-ID") UUID tenantId,
