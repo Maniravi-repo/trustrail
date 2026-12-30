@@ -21,7 +21,7 @@
 | [#12](https://github.com/Maniravi-repo/trustrail/pull/12) | `harden/review-p1-p2-remediation` → `main` | Merged (`4cf21d5`) | Mandatory prod hardware-backed signers, Terraform Stage 3 IAM fix, `TenantDecisionSignerResolver`, duplicate-key checks, beneficiary change/revoke lifecycle, signed mTLS beneficiary sync, opt-in AWS KMS ITs, Terraform CI validation |
 | [#13](https://github.com/Maniravi-repo/trustrail/pull/13) | `harden/phase4-beneficiary-lifecycle` → `main` | Merged (`e6209cc`) | Phase 4: transactional `beneficiary_sync_outbox` (`V12`) with backoff/DLQ/alerts + `BeneficiarySyncOutboxScheduler`, explicit gateway acknowledgment & signed `activatesAt` cooling-off (`V4`), fail-closed missing-state rejection in `DualRootEnforcer`, mandatory `supplierId` binding & disabled unbound `execute()` on Stripe/RazorpayX |
 | [#14](https://github.com/Maniravi-repo/trustrail/pull/14) | `harden/prod-scheduler-guard-and-staging-manifests` → `main` | Merged (`917014e`) | Mandatory `beneficiary-sync.scheduler-enabled=true` in `BackendProductionConfigValidator`, staging production manifest templates & pilot checklist (`infra/staging/`) |
-| #15 | `docs/sync-openapi-and-residual-risks` → `main` | Open | Sync `openapi.yaml`, `api-contract.md` (5 Phase 4 beneficiary/outbox endpoints), and `residual-risks.md` (`RR-007`/`RR-008`) with current `main` |
+| [#15](https://github.com/Maniravi-repo/trustrail/pull/15) | `docs/sync-openapi-and-residual-risks` → `main` | Merged (`b31a8c6`) | Sync `openapi.yaml`, `api-contract.md` (5 Phase 4 beneficiary/outbox endpoints), and `residual-risks.md` (`RR-007`/`RR-008`) with current `main` |
 
 ## 2. Gate Criteria Status
 
@@ -46,9 +46,9 @@
 |---|---|---|
 | **Live AWS KMS opt-in IT execution** (`AwsKmsDecisionSignerIT`, `AwsKmsGatewaySignerIT`) | Platform / Security | Passing run with `TRUSTRAIL_RUN_AWS_KMS_IT=true` against real `ECC_NIST_EDWARDS25519` keys (and Stage 3 cross-account `AssumeRole` + `ExternalId`) |
 | **Live Stripe / RazorpayX / bank sandbox integration** | Customer / Platform | End-to-end sandbox execution using real verified `acct_*`/`ba_*`/`fa_*` destinations and independent statement reconciliation |
-| **Production config manifests** (`production-mode=true`, `require-tenant-isolated-keys=true`, `push-mtls.enabled=true`, `push-mtls.required=true`, `require-peer-identity-binding=true`, `allow-private-endpoints=false`) | SRE / DevOps | Rendered manifests + staging startup test |
+| **Production config manifests** (`infra/staging/`) | SRE / DevOps | Templates committed; populate secrets and verify staging startup test with all mandatory flags enabled |
 | **Live DLQ paging & bank statement reconciliation** | SRE / Treasury | Test alert delivered to PagerDuty/Opsgenie/SIEM + reconciliation SLA verified |
 | **Online revocation & L3/L4 egress firewall** | Network / Security | OCSP stapling or automated CRL refresh + outbound CIDR firewall rules |
-| **Repository visibility** | Repo Admin | Currently `PUBLIC` temporarily for external agent review; switch back to `PRIVATE` after review (`gh repo edit Maniravi-repo/trustrail --visibility private`) if desired |
+| **Repository visibility** | Repo Admin | Currently `PUBLIC` (keeps GitHub Free 6-check branch protection active). Switching back to `PRIVATE` disables branch protection until upgraded to GitHub Pro/Team |
 | **Independent penetration test & DR drill** | External / SRE | Signed pentest report with zero open Critical/High findings + failover drill |
-| **Branch protection completion** | Maintainers | `main` protected with required CI checks (`backend`, `customer-gateway`, `frontend`, `sdk-typescript`, `security-scans`); add `terraform` to required checks once PR #12 merges |
+| **Branch protection (multi-reviewer)** | Maintainers | All 6 CI checks (`backend`, `customer-gateway`, `frontend`, `sdk-typescript`, `security-scans`, `terraform`) are required on `main` (`strict: true`, `approvals: 1`); enable `enforce_admins: true` and `2` approvals when a second maintainer joins |
