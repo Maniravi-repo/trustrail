@@ -101,11 +101,14 @@ export interface AgentAssertionOptions {
   privateKey: KeyObject;
   audience?: string;
   lifetimeSeconds?: number;
+  /** Optional SHA-256 hex hash of canonical request body (`req_hash`, required in production). */
+  requestHash?: string;
 }
 
 /**
  * Mints a short-lived Ed25519 compact JWT (`X-Agent-Assertion`) for agent
  * service authentication against `POST /api/v1/authorization/decisions`.
+ * Always includes a single-use `jti` and binds `req_hash` when provided.
  */
 export function createAgentAssertion(options: AgentAssertionOptions): string {
   const lifetime = options.lifetimeSeconds ?? 120;
@@ -117,17 +120,18 @@ export function createAgentAssertion(options: AgentAssertionOptions): string {
     JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: options.keyId }),
     'utf8',
   ).toString('base64url');
-  const claims = Buffer.from(
-    JSON.stringify({
-      iss: options.agentId,
-      sub: options.agentId,
-      aud: options.audience ?? 'trustrail-api',
-      jti: randomUUID(),
-      iat: now,
-      exp: now + lifetime,
-    }),
-    'utf8',
-  ).toString('base64url');
+  const payload: Record<string, unknown> = {
+    iss: options.agentId,
+    sub: options.agentId,
+    aud: options.audience ?? 'trustrail-api',
+    jti: randomUUID(),
+    iat: now,
+    exp: now + lifetime,
+  };
+  if (options.requestHash) {
+    payload.req_hash = options.requestHash;
+  }
+  const claims = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signingInput = `${header}.${claims}`;
   const signature = sign(null, Buffer.from(signingInput, 'ascii'), options.privateKey).toString(
     'base64url',

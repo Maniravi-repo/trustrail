@@ -9,6 +9,8 @@ services:
       POSTGRES_USER: trustrail
       POSTGRES_PASSWORD: ${DB_PASSWORD:-trustrail_local_only}
       POSTGRES_DB: trustrail
+    volumes:
+      - ./local/postgres:/docker-entrypoint-initdb.d:ro
     ports:
       - "5432:5432"
     healthcheck:
@@ -50,8 +52,12 @@ services:
     environment:
       PORT: 8080
       DB_URL: jdbc:postgresql://postgres:5432/trustrail
-      DB_USERNAME: trustrail
-      DB_PASSWORD: ${DB_PASSWORD:-trustrail_local_only}
+      # F-05: Runtime queries run as NOSUPERUSER NOBYPASSRLS so FORCE RLS is enforced.
+      DB_USERNAME: ${DB_APP_USERNAME:-trustrail_app}
+      DB_PASSWORD: ${DB_APP_PASSWORD:-trustrail_app_local_only}
+      # Flyway DDL migrations run under the separate owner role.
+      SPRING_FLYWAY_USER: trustrail
+      SPRING_FLYWAY_PASSWORD: ${DB_PASSWORD:-trustrail_local_only}
       OIDC_ISSUER_URI: http://keycloak:8080/realms/trustrail-local
       OIDC_AUDIENCE: trustrail-api
       WEBAUTHN_ALLOWED_ORIGINS: http://localhost:8080,http://localhost:5173
@@ -75,6 +81,10 @@ services:
       GATEWAY_CLOUD_PUBLIC_KEY_X509_BASE64: ${GATEWAY_CLOUD_PUBLIC_KEY_X509_BASE64:-}
       GATEWAY_ALLOW_EPHEMERAL_SIGNING_KEY: ${GATEWAY_ALLOW_EPHEMERAL_SIGNING_KEY:-false}
       GATEWAY_CLOUD_BASE_URL: http://api:8080
+      # N-02: OAuth2 client_credentials token refresh (mandatory in production).
+      GATEWAY_CLOUD_OAUTH_TOKEN_URL: ${GATEWAY_CLOUD_OAUTH_TOKEN_URL:-http://keycloak:8080/realms/trustrail-local/protocol/openid-connect/token}
+      GATEWAY_CLOUD_OAUTH_CLIENT_ID: ${GATEWAY_CLOUD_OAUTH_CLIENT_ID:-trustrail-gateway-local}
+      GATEWAY_CLOUD_OAUTH_CLIENT_SECRET: ${GATEWAY_CLOUD_OAUTH_CLIENT_SECRET:-}
       GATEWAY_MAX_SINGLE_PAYMENT: "5000.00"
       GATEWAY_DAILY_CEILING: "25000.00"
       GATEWAY_CEILING_CURRENCY: USD

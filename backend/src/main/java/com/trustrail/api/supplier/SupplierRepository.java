@@ -96,15 +96,23 @@ public class SupplierRepository {
 
     public BankAccountRecord insertBankAccount(
             UUID tenantId, UUID supplierId, UUID createdBy, BankAccountCreateRequest request) {
+        return insertBankAccount(tenantId, supplierId, createdBy, request,
+                request.accountFingerprint(), "legacy-hmac-v1", "HMAC-SHA-256");
+    }
+
+    public BankAccountRecord insertBankAccount(
+            UUID tenantId, UUID supplierId, UUID createdBy, BankAccountCreateRequest request,
+            String computedFingerprint, String fingerprintKeyId, String fingerprintAlgorithm) {
         return jdbcTemplate.queryForObject("""
                 INSERT INTO supplier_bank_accounts (
-                    tenant_id, supplier_id, account_fingerprint, masked_account, bank_country,
-                    currency, evidence_reference, created_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    tenant_id, supplier_id, account_fingerprint, fingerprint_key_id, fingerprint_algorithm,
+                    masked_account, bank_country, currency, evidence_reference, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING %s
                 """.formatted(BANK_ACCOUNT_COLUMNS), BANK_ACCOUNT_ROW_MAPPER,
-                tenantId, supplierId, request.accountFingerprint(), request.maskedAccount(),
-                request.bankCountry(), request.currency(), request.evidenceReference(), createdBy);
+                tenantId, supplierId, computedFingerprint, fingerprintKeyId, fingerprintAlgorithm,
+                request.maskedAccount(), request.bankCountry(), request.currency(),
+                request.evidenceReference(), createdBy);
     }
 
     public Optional<BankAccountRecord> findBankAccountByIdForUpdate(UUID tenantId, UUID bankAccountId) {
@@ -141,9 +149,18 @@ public class SupplierRepository {
 
     public BankAccountRecord changeBankAccount(
             UUID tenantId, UUID bankAccountId, UUID changedBy, BankAccountChangeRequest request) {
+        return changeBankAccount(tenantId, bankAccountId, changedBy, request,
+                request.accountFingerprint(), "legacy-hmac-v1", "HMAC-SHA-256");
+    }
+
+    public BankAccountRecord changeBankAccount(
+            UUID tenantId, UUID bankAccountId, UUID changedBy, BankAccountChangeRequest request,
+            String computedFingerprint, String fingerprintKeyId, String fingerprintAlgorithm) {
         jdbcTemplate.update("""
                 UPDATE supplier_bank_accounts
                 SET account_fingerprint = ?,
+                    fingerprint_key_id = ?,
+                    fingerprint_algorithm = ?,
                     masked_account = ?,
                     bank_country = ?,
                     currency = ?,
@@ -156,7 +173,9 @@ public class SupplierRepository {
                     account_version = account_version + 1
                 WHERE tenant_id = ? AND id = ?
                 """,
-                request.accountFingerprint(),
+                computedFingerprint,
+                fingerprintKeyId,
+                fingerprintAlgorithm,
                 request.maskedAccount(),
                 request.bankCountry(),
                 request.currency(),

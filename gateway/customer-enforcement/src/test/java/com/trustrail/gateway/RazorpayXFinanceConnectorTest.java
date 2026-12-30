@@ -188,13 +188,16 @@ class RazorpayXFinanceConnectorTest {
             }
             assertEquals(0, redirectHits.get());
 
-            // 7. queryStatus mapping.
+            // 7. queryStatus mapping (direct provider ID and N-04 local TR-... reference_id lookup).
             queryBody.set("{\"id\":\"pout_123\",\"status\":\"processed\"}");
             assertEquals("SUCCEEDED", connector.queryStatus("pout_123"));
             queryBody.set("{\"id\":\"pout_123\",\"status\":\"reversed\"}");
             assertEquals("FAILED", connector.queryStatus("pout_123"));
             queryBody.set("{\"id\":\"pout_123\",\"status\":\"processing\"}");
             assertEquals("UNKNOWN", connector.queryStatus("pout_123"));
+            queryBody.set("{\"items\":[{\"id\":\"pout_999\",\"reference_id\":\"TR-timeout-rzp\",\"status\":\"processed\"}]}");
+            assertEquals("SUCCEEDED", connector.queryStatus("TR-timeout-rzp"));
+            assertEquals("UNKNOWN", connector.queryStatus("TR-missing-rzp"));
         } finally {
             server.stop(0);
         }

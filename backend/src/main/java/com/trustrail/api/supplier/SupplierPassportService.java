@@ -24,13 +24,23 @@ public class SupplierPassportService {
     private final TenantContext tenantContext;
     private final long coolingOffSeconds;
     private final BeneficiarySyncOutboxService syncOutboxService;
+    private final SupplierAccountFingerprintService fingerprintService;
 
     public SupplierPassportService(
             SupplierRepository supplierRepository,
             SupplierAuditRepository auditRepository,
             TenantContext tenantContext,
             long coolingOffSeconds) {
-        this(supplierRepository, auditRepository, tenantContext, coolingOffSeconds, null);
+        this(supplierRepository, auditRepository, tenantContext, coolingOffSeconds, null, null);
+    }
+
+    public SupplierPassportService(
+            SupplierRepository supplierRepository,
+            SupplierAuditRepository auditRepository,
+            TenantContext tenantContext,
+            long coolingOffSeconds,
+            @Nullable BeneficiarySyncOutboxService syncOutboxService) {
+        this(supplierRepository, auditRepository, tenantContext, coolingOffSeconds, syncOutboxService, null);
     }
 
     @Autowired
@@ -39,12 +49,14 @@ public class SupplierPassportService {
             SupplierAuditRepository auditRepository,
             TenantContext tenantContext,
             @Value("${trustrail.supplier.bank-account-cooling-off-seconds:86400}") long coolingOffSeconds,
-            @Nullable BeneficiarySyncOutboxService syncOutboxService) {
+            @Nullable BeneficiarySyncOutboxService syncOutboxService,
+            @Nullable SupplierAccountFingerprintService fingerprintService) {
         this.supplierRepository = supplierRepository;
         this.auditRepository = auditRepository;
         this.tenantContext = tenantContext;
         this.coolingOffSeconds = Math.max(0, coolingOffSeconds);
         this.syncOutboxService = syncOutboxService;
+        this.fingerprintService = fingerprintService;
     }
 
     @Transactional(readOnly = true)
@@ -89,7 +101,16 @@ public class SupplierPassportService {
 
         BankAccountRecord account;
         try {
-            account = supplierRepository.insertBankAccount(actor.tenantId(), supplierId, actor.userId(), request);
+            if (fingerprintService != null) {
+                SupplierAccountFingerprintService.ComputedFingerprint fp = fingerprintService.resolve(
+                        request.accountFingerprint(), request.bankCountry(), request.currency(),
+                        request.routingCode(), request.accountNumber(), request.evidenceReference());
+                account = supplierRepository.insertBankAccount(
+                        actor.tenantId(), supplierId, actor.userId(), request,
+                        fp.fingerprint(), fp.keyId(), fp.algorithm());
+            } else {
+                account = supplierRepository.insertBankAccount(actor.tenantId(), supplierId, actor.userId(), request);
+            }
         } catch (DuplicateKeyException exception) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT, "This account fingerprint already exists for the supplier");
@@ -135,7 +156,16 @@ public class SupplierPassportService {
         }
         BankAccountRecord updated;
         try {
-            updated = supplierRepository.changeBankAccount(actor.tenantId(), bankAccountId, actor.userId(), request);
+            if (fingerprintService != null) {
+                SupplierAccountFingerprintService.ComputedFingerprint fp = fingerprintService.resolve(
+                        request.accountFingerprint(), request.bankCountry(), request.currency(),
+                        request.routingCode(), request.accountNumber(), request.evidenceReference());
+                updated = supplierRepository.changeBankAccount(
+                        actor.tenantId(), bankAccountId, actor.userId(), request,
+                        fp.fingerprint(), fp.keyId(), fp.algorithm());
+            } else {
+                updated = supplierRepository.changeBankAccount(actor.tenantId(), bankAccountId, actor.userId(), request);
+            }
         } catch (DuplicateKeyException exception) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT, "This account fingerprint already exists for the supplier");

@@ -105,9 +105,13 @@ public class AuthorizationDecisionService {
         validateIdempotencyKey(idempotencyKey);
         validateContext(request.context());
 
+        String canonicalRequest = canonicalRequest(actor.tenantId(), request);
+        String requestHash = CanonicalJson.sha256Hex(canonicalRequest);
+
         AgentCredentialRecord verifiedCredential = null;
         if (agentAssertion != null && !agentAssertion.isBlank()) {
-            verifiedCredential = agentAssertionVerifier.verify(actor.tenantId(), request.agentId(), agentAssertion);
+            verifiedCredential = agentAssertionVerifier.verify(
+                    actor.tenantId(), request.agentId(), agentAssertion, requestHash);
         }
 
         // Strict lock order: supplier row -> mandate row -> bank account row (prevents AB-BA deadlocks).
@@ -119,8 +123,6 @@ public class AuthorizationDecisionService {
                     "Only the mandate principal or an authenticated agent credential can request authorization");
         }
 
-        String canonicalRequest = canonicalRequest(actor.tenantId(), request);
-        String requestHash = CanonicalJson.sha256Hex(canonicalRequest);
         if (!repository.reserveIdempotency(actor.tenantId(), idempotencyKey, requestHash)) {
             AuthorizationDecisionRepository.IdempotencyRecord existing = repository
                     .findIdempotencyForUpdate(actor.tenantId(), idempotencyKey)

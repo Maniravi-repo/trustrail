@@ -43,6 +43,9 @@ public class ExecutionResolutionController {
         return resolutionService.startChallenge(actor, decisionId, request.resolution(), request.bankEvidenceRef());
     }
 
+    public record ResolutionRejectRequest(
+            @NotBlank @Size(max = 500) String reason) { }
+
     @PostMapping("/{decisionId}/resolve")
     public Map<String, Object> resolve(
             @RequestHeader("X-Tenant-ID") UUID tenantId,
@@ -50,5 +53,14 @@ public class ExecutionResolutionController {
             @Valid @RequestBody ExecutionResolutionRequest request) {
         TenantActor actor = actorResolver.requireActor(tenantId);
         return resolutionService.resolve(actor, decisionId, request);
+    }
+
+    @PostMapping("/{decisionId}/resolve/reject")
+    public Map<String, Object> reject(
+            @RequestHeader("X-Tenant-ID") UUID tenantId,
+            @PathVariable UUID decisionId,
+            @Valid @RequestBody ResolutionRejectRequest request) {
+        TenantActor actor = actorResolver.requireActor(tenantId);
+        return resolutionService.reject(actor, decisionId, request.reason());
     }
 }
