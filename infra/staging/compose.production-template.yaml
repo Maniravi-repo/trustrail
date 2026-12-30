@@ -1,0 +1,67 @@
+# TrustRail Staging / Production Deployment Template (NO real secrets)
+# Copy env.production.example -> .env.staging (never commit filled env files).
+# In real deployments, mount PKCS#12 keystores/truststores and CRLs from your
+# secret manager (Kubernetes Secrets / AWS Secrets Manager / Vault) with mode 0400.
+
+services:
+  trustrail-api:
+    build:
+      context: ../../backend
+    restart: unless-stopped
+    env_file:
+      - .env.staging
+    environment:
+      TRUSTRAIL_PRODUCTION_MODE: "true"
+      TRUSTRAIL_LOCAL_HELPERS_ENABLED: "false"
+      TRUSTRAIL_AUTHORIZATION_SIGNING_PROVIDER: "aws-kms"
+      TRUSTRAIL_AUTHORIZATION_REQUIRE_HARDWARE_BACKED_SIGNER: "true"
+      TRUSTRAIL_AUTHORIZATION_REQUIRE_TENANT_ISOLATED_KEYS: "true"
+      TRUSTRAIL_AUTHORIZATION_ALLOW_SHARED_KEY_IN_PRODUCTION: "false"
+      TRUSTRAIL_BENEFICIARY_SYNC_SCHEDULER_ENABLED: "true"
+      TRUSTRAIL_GATEWAY_EGRESS_ALLOW_PRIVATE_ENDPOINTS: "false"
+      TRUSTRAIL_GATEWAY_PUSH_MTLS_ENABLED: "true"
+      TRUSTRAIL_GATEWAY_PUSH_MTLS_REQUIRED: "true"
+      TRUSTRAIL_GATEWAY_PUSH_MTLS_REQUIRE_PEER_IDENTITY_BINDING: "true"
+    ports:
+      - "8443:8080"
+    volumes:
+      - ${SECRETS_DIR:-/run/trustrail-secrets/cloud}:/run/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  trustrail-gateway:
+    build:
+      context: ../../gateway/customer-enforcement
+    restart: unless-stopped
+    env_file:
+      - .env.staging
+    environment:
+      GATEWAY_PRODUCTION_MODE: "true"
+      GATEWAY_LEDGER_MODE: "postgres"
+      GATEWAY_ALLOW_EPHEMERAL_FILE_LEDGER: "false"
+      GATEWAY_ALLOW_EPHEMERAL_SIGNING_KEY: "false"
+      GATEWAY_REQUIRE_CLOUD_SYNC: "true"
+      GATEWAY_OUTBOX_SCHEDULER_ENABLED: "true"
+      GATEWAY_MTLS_ENABLED: "true"
+      GATEWAY_SIGNING_PROVIDER: "aws-kms"
+      GATEWAY_SIGNING_REQUIRE_HARDWARE_BACKED: "true"
+      SERVER_SSL_ENABLED: "true"
+      SERVER_SSL_CLIENT_AUTH: "need"
+      SERVER_SSL_KEY_STORE_TYPE: "PKCS12"
+      SERVER_SSL_TRUST_STORE_TYPE: "PKCS12"
+    ports:
+      - "8444:8090"
+    volumes:
+      - ${SECRETS_DIR:-/run/trustrail-secrets/gateway}:/run/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
