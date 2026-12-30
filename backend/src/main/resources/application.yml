@@ -22,6 +22,8 @@ trustrail:
     enabled: ${TRUSTRAIL_LOCAL_HELPERS_ENABLED:false}
   supplier:
     bank-account-cooling-off-seconds: ${TRUSTRAIL_SUPPLIER_COOLING_OFF_SECONDS:86400}
+    fingerprint-hmac-key: ${TRUSTRAIL_SUPPLIER_FINGERPRINT_HMAC_KEY:}
+    fingerprint-key-id: ${TRUSTRAIL_SUPPLIER_FINGERPRINT_KEY_ID:supplier-hmac-v1}
   webauthn:
     rp-id: ${WEBAUTHN_RP_ID:localhost}
     rp-name: ${WEBAUTHN_RP_NAME:TrustRail}

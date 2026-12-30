@@ -238,10 +238,15 @@ public class StripeFinanceConnector implements FinanceConnector {
         if (executionReference == null || executionReference.isBlank()) {
             return "UNKNOWN";
         }
+        String ref = executionReference.trim();
+        boolean isProviderId = rail == Rail.CONNECT_TRANSFER ? ref.startsWith("tr_") : ref.startsWith("po_");
+        if (!isProviderId) {
+            return queryByIdempotencyReference(ref);
+        }
         String endpoint = rail == Rail.CONNECT_TRANSFER ? "/v1/transfers/" : "/v1/payouts/";
         try {
             HttpRequest request = HttpRequest.newBuilder(
-                            URI.create(baseUri + endpoint + encode(executionReference)))
+                            URI.create(baseUri + endpoint + encode(ref)))
                     .timeout(TIMEOUT)
                     .header("Authorization", "Bearer " + secretKey)
                     .GET()
@@ -252,6 +257,48 @@ public class StripeFinanceConnector implements FinanceConnector {
             }
             JsonNode node = objectMapper.readTree(response.body());
             return rail == Rail.CONNECT_TRANSFER ? mapTransferStatus(node) : mapPayoutStatus(node.path("status").asText(""));
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return "UNKNOWN";
+        } catch (Exception exception) {
+            return "UNKNOWN";
+        }
+    }
+
+    /**
+     * Resolves ambiguous transport-timeout executions stored with a local reference
+     * ({@code TR-...}) by querying Stripe's list endpoint and matching
+     * {@code transfer_group} or {@code metadata.idempotency_ref} (N-04, F-06).
+     */
+    private String queryByIdempotencyReference(String idempotencyRef) {
+        String path = rail == Rail.CONNECT_TRANSFER
+                ? "/v1/transfers?transfer_group=" + encode(idempotencyRef) + "&limit=10"
+                : "/v1/payouts?limit=100";
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(baseUri + path))
+                    .timeout(TIMEOUT)
+                    .header("Authorization", "Bearer " + secretKey)
+                    .GET()
+                    .build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                return "UNKNOWN";
+            }
+            JsonNode data = objectMapper.readTree(response.body()).path("data");
+            if (!data.isArray()) {
+                return "UNKNOWN";
+            }
+            for (JsonNode item : data) {
+                String metaRef = item.path("metadata").path("idempotency_ref").asText("");
+                String group = item.path("transfer_group").asText("");
+                if (idempotencyRef.equals(metaRef)
+                        || (rail == Rail.CONNECT_TRANSFER && idempotencyRef.equals(group))) {
+                    return rail == Rail.CONNECT_TRANSFER
+                            ? mapTransferStatus(item)
+                            : mapPayoutStatus(item.path("status").asText(""));
+                }
+            }
+            return "UNKNOWN";
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             return "UNKNOWN";

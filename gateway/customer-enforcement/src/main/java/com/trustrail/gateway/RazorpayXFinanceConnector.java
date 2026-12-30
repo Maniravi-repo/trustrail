@@ -237,9 +237,13 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
         if (executionReference == null || executionReference.isBlank()) {
             return "UNKNOWN";
         }
+        String ref = executionReference.trim();
+        if (!ref.startsWith("pout_")) {
+            return queryByReferenceId(ref);
+        }
         try {
             HttpRequest request = HttpRequest.newBuilder(
-                            URI.create(baseUri + "/v1/payouts/" + encode(executionReference)))
+                            URI.create(baseUri + "/v1/payouts/" + encode(ref)))
                     .timeout(TIMEOUT)
                     .header("Authorization", authorizationHeader)
                     .GET()
@@ -250,6 +254,42 @@ public class RazorpayXFinanceConnector implements FinanceConnector {
             }
             JsonNode node = objectMapper.readTree(response.body());
             return mapRazorpayStatus(node.path("status").asText(""));
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return "UNKNOWN";
+        } catch (Exception exception) {
+            return "UNKNOWN";
+        }
+    }
+
+    /**
+     * Resolves ambiguous transport-timeout payouts stored with a local reference
+     * ({@code TR-...}) via {@code GET /v1/payouts?account_number=...&reference_id=...}
+     * (N-04, F-06).
+     */
+    private String queryByReferenceId(String referenceId) {
+        String path = "/v1/payouts?account_number=" + encode(accountNumber)
+                + "&reference_id=" + encode(referenceId);
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(baseUri + path))
+                    .timeout(TIMEOUT)
+                    .header("Authorization", authorizationHeader)
+                    .GET()
+                    .build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                return "UNKNOWN";
+            }
+            JsonNode items = objectMapper.readTree(response.body()).path("items");
+            if (!items.isArray()) {
+                return "UNKNOWN";
+            }
+            for (JsonNode item : items) {
+                if (referenceId.equals(item.path("reference_id").asText(""))) {
+                    return mapRazorpayStatus(item.path("status").asText(""));
+                }
+            }
+            return "UNKNOWN";
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             return "UNKNOWN";

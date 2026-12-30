@@ -602,6 +602,7 @@ class TrustRailAcceptanceIntegrationTest {
                         "iss", agentId.toString(),
                         "sub", agentId.toString(),
                         "aud", "trustrail-api",
+                        "jti", UUID.randomUUID().toString(),
                         "iat", now,
                         "exp", now + 120)));
         String signingInput = header + "." + payload;

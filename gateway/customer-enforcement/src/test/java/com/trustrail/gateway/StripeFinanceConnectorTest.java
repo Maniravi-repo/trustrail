@@ -197,13 +197,18 @@ class StripeFinanceConnectorTest {
             }
             assertEquals(0, redirectHits.get());
 
-            // queryStatus on both rails.
+            // queryStatus on both rails (direct provider ID and N-04 local TR-... idempotency lookup).
             queryBody.set("{\"id\":\"po_123\",\"status\":\"canceled\"}");
             assertEquals("FAILED", payout.queryStatus("po_123"));
+            queryBody.set("{\"data\":[{\"id\":\"po_999\",\"status\":\"paid\",\"metadata\":{\"idempotency_ref\":\"TR-timeout-po\"}}]}");
+            assertEquals("SUCCEEDED", payout.queryStatus("TR-timeout-po"));
             queryBody.set("{\"id\":\"tr_123\",\"reversed\":false}");
             assertEquals("SUCCEEDED", transfer.queryStatus("tr_123"));
             queryBody.set("{\"id\":\"tr_123\",\"reversed\":true}");
             assertEquals("FAILED", transfer.queryStatus("tr_123"));
+            queryBody.set("{\"data\":[{\"id\":\"tr_999\",\"reversed\":false,\"transfer_group\":\"TR-timeout-tr\"}]}");
+            assertEquals("SUCCEEDED", transfer.queryStatus("TR-timeout-tr"));
+            assertEquals("UNKNOWN", transfer.queryStatus("TR-missing-tr"));
         } finally {
             server.stop(0);
         }
