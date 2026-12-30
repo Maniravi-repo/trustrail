@@ -202,7 +202,7 @@ public class JdbcExecutionLedger implements ExecutionLedger {
     public void recordBeneficiaryState(String tenantId, GatewayModels.BeneficiaryState state) {
         List<GatewayModels.BeneficiaryState> currentRows = jdbcTemplate.query("""
                 SELECT supplier_id, bank_account_id, account_fingerprint, account_version,
-                       status, updated_at_epoch_seconds
+                       status, activates_at_epoch_seconds, updated_at_epoch_seconds
                 FROM gateway_beneficiary_state
                 WHERE tenant_id = ? AND bank_account_id = ?
                 FOR UPDATE
@@ -212,26 +212,40 @@ public class JdbcExecutionLedger implements ExecutionLedger {
                 rs.getString("account_fingerprint"),
                 rs.getInt("account_version"),
                 rs.getString("status"),
+                rs.getLong("activates_at_epoch_seconds"),
                 rs.getLong("updated_at_epoch_seconds")), tenantId, state.bankAccountId());
         if (!currentRows.isEmpty()) {
             GatewayModels.BeneficiaryState existing = currentRows.getFirst();
+            boolean exactDuplicate = existing.accountVersion() == state.accountVersion()
+                    && existing.supplierId().equals(state.supplierId())
+                    && existing.accountFingerprint().equals(state.accountFingerprint())
+                    && existing.status().equals(state.status())
+                    && existing.activatesAtEpochSeconds() == state.activatesAtEpochSeconds();
+            if (exactDuplicate) {
+                return;
+            }
             if ("REVOKED".equals(existing.status()) && !"REVOKED".equals(state.status())) {
                 throw new IllegalStateException("Cannot revert a REVOKED beneficiary bank account");
             }
             if (state.accountVersion() < existing.accountVersion()) {
                 throw new IllegalStateException("Stale beneficiary accountVersion rejected (cannot roll back)");
             }
+            if (state.accountVersion() == existing.accountVersion() && !"REVOKED".equals(state.status())) {
+                throw new IllegalStateException(
+                        "Conflicting beneficiary update at same accountVersion=" + state.accountVersion());
+            }
         }
         jdbcTemplate.update("""
                 INSERT INTO gateway_beneficiary_state (
                     tenant_id, bank_account_id, supplier_id, account_fingerprint,
-                    account_version, status, updated_at_epoch_seconds, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, now())
+                    account_version, status, activates_at_epoch_seconds, updated_at_epoch_seconds, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, now())
                 ON CONFLICT (tenant_id, bank_account_id) DO UPDATE SET
                     supplier_id = EXCLUDED.supplier_id,
                     account_fingerprint = EXCLUDED.account_fingerprint,
                     account_version = EXCLUDED.account_version,
                     status = EXCLUDED.status,
+                    activates_at_epoch_seconds = EXCLUDED.activates_at_epoch_seconds,
                     updated_at_epoch_seconds = EXCLUDED.updated_at_epoch_seconds,
                     synced_at = now()
                 WHERE EXCLUDED.account_version > gateway_beneficiary_state.account_version
@@ -240,14 +254,14 @@ public class JdbcExecutionLedger implements ExecutionLedger {
                        AND gateway_beneficiary_state.status <> 'REVOKED')
                 """,
                 tenantId, state.bankAccountId(), state.supplierId(), state.accountFingerprint(),
-                state.accountVersion(), state.status(), state.updatedAtEpochSeconds());
+                state.accountVersion(), state.status(), state.activatesAtEpochSeconds(), state.updatedAtEpochSeconds());
     }
 
     @Override
     public Optional<GatewayModels.BeneficiaryState> findBeneficiaryState(String tenantId, String bankAccountId) {
         List<GatewayModels.BeneficiaryState> rows = jdbcTemplate.query("""
                 SELECT supplier_id, bank_account_id, account_fingerprint, account_version,
-                       status, updated_at_epoch_seconds
+                       status, activates_at_epoch_seconds, updated_at_epoch_seconds
                 FROM gateway_beneficiary_state
                 WHERE tenant_id = ? AND bank_account_id = ?
                 """, (rs, rowNum) -> new GatewayModels.BeneficiaryState(
@@ -256,6 +270,7 @@ public class JdbcExecutionLedger implements ExecutionLedger {
                 rs.getString("account_fingerprint"),
                 rs.getInt("account_version"),
                 rs.getString("status"),
+                rs.getLong("activates_at_epoch_seconds"),
                 rs.getLong("updated_at_epoch_seconds")), tenantId, bankAccountId);
         return rows.stream().findFirst();
     }
@@ -265,7 +280,7 @@ public class JdbcExecutionLedger implements ExecutionLedger {
         Map<String, GatewayModels.BeneficiaryState> result = new LinkedHashMap<>();
         jdbcTemplate.query("""
                 SELECT supplier_id, bank_account_id, account_fingerprint, account_version,
-                       status, updated_at_epoch_seconds
+                       status, activates_at_epoch_seconds, updated_at_epoch_seconds
                 FROM gateway_beneficiary_state
                 WHERE tenant_id = ?
                 ORDER BY bank_account_id
@@ -276,6 +291,7 @@ public class JdbcExecutionLedger implements ExecutionLedger {
                     rs.getString("account_fingerprint"),
                     rs.getInt("account_version"),
                     rs.getString("status"),
+                    rs.getLong("activates_at_epoch_seconds"),
                     rs.getLong("updated_at_epoch_seconds"));
             result.put(st.bankAccountId(), st);
         }, tenantId);

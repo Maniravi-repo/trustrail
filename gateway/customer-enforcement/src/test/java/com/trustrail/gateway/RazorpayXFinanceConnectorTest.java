@@ -68,15 +68,18 @@ class RazorpayXFinanceConnectorTest {
                 om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "", false, validMap, null));
         assertThrows(IllegalArgumentException.class, () -> new RazorpayXFinanceConnector(
                 om, pubB64, "http://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false, validMap, null));
-        // Empty map, wrong fund account prefix, and invalid mode MUST fail closed at startup.
+        // Empty map, blank supplierId, wrong fund account prefix, and invalid mode MUST fail closed at startup.
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
                 om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false, Map.of(), null));
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
                 om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false,
-                Map.of("fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("bad_id", "NEFT", "payout")), null));
+                Map.of("fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("", "fa_123", "NEFT", "payout", true, "ACTIVE", "")), null));
         assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
                 om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false,
-                Map.of("fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("fa_123", "SWIFT", "payout")), null));
+                Map.of("fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("sup-1", "bad_id", "NEFT", "payout", true, "ACTIVE", "")), null));
+        assertThrows(IllegalStateException.class, () -> new RazorpayXFinanceConnector(
+                om, pubB64, "https://api.razorpay.com", "rzp_test_123", "secret", "src-acct-test", false,
+                Map.of("fp-1", new RazorpayXFinanceConnector.BeneficiaryDestination("sup-1", "fa_123", "SWIFT", "payout", true, "ACTIVE", "")), null));
 
         Path caKs = tempDir.resolve("ca.p12");
         Path caCert = tempDir.resolve("ca.cer");
@@ -110,8 +113,8 @@ class RazorpayXFinanceConnectorTest {
                     .encodeToString("rzp_test_sandbox_2026:test_secret_2026".getBytes(StandardCharsets.UTF_8));
 
             // 1. Valid co-signature + verified beneficiary sends fund_account_id, mode, purpose, queue_if_low_balance=false.
-            GatewayModels.ExecutionOutcome processed = connector.execute(
-                    "jti-1", "TR-1", new BigDecimal("123.45"), "INR", "fp-1", input, validSig);
+            GatewayModels.ExecutionOutcome processed = connector.executeBound(
+                    "jti-1", "TR-1", new BigDecimal("123.45"), "INR", "sup-1", "fp-1", input, validSig);
             assertEquals("SUCCEEDED", processed.status());
             assertEquals("pout_123", processed.executionReference());
             assertEquals(expectedBasic, lastAuth.get());
@@ -128,7 +131,13 @@ class RazorpayXFinanceConnectorTest {
             assertEquals("jti-1", sent.path("notes").path("trustrail_jti").asText());
             assertEquals("fp-1", sent.path("notes").path("beneficiary_fingerprint").asText());
 
-            // 2. Unmapped, cross-supplier, revoked, unverified, and cooling-off beneficiaries blocked with ZERO HTTP calls.
+            // 2. Legacy unbound execute(), null/blank/cross-supplier, unmapped, revoked, unverified, and cooling-off blocked with ZERO HTTP calls.
+            assertThrows(SecurityException.class, () -> connector.execute(
+                    "jti-unbound", "TR-unbound", new BigDecimal("10.00"), "INR", "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-null-sup", "TR-null-sup", new BigDecimal("10.00"), "INR", null, "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-blank-sup", "TR-blank-sup", new BigDecimal("10.00"), "INR", "   ", "fp-1", input, validSig));
             assertThrows(SecurityException.class, () -> connector.executeBound(
                     "jti-unmapped", "TR-unmapped", new BigDecimal("10.00"), "INR", "sup-1", "fp-unknown", input, validSig));
             assertThrows(SecurityException.class, () -> connector.executeBound(
@@ -142,40 +151,40 @@ class RazorpayXFinanceConnectorTest {
             assertEquals(1, postHits.get());
 
             // 3. Forged co-signature blocked locally with ZERO HTTP calls.
-            assertThrows(SecurityException.class, () -> connector.execute(
-                    "jti-bad", "TR-bad", new BigDecimal("10.00"), "INR", "fp-1", input, "forged"));
+            assertThrows(SecurityException.class, () -> connector.executeBound(
+                    "jti-bad", "TR-bad", new BigDecimal("10.00"), "INR", "sup-1", "fp-1", input, "forged"));
             assertEquals(1, postHits.get());
 
             // 4. Sub-paise precision rejected locally with ZERO HTTP calls.
-            assertEquals("FAILED", connector.execute(
-                    "jti-sub", "TR-sub", new BigDecimal("10.123"), "INR", "fp-1", input, validSig).status());
+            assertEquals("FAILED", connector.executeBound(
+                    "jti-sub", "TR-sub", new BigDecimal("10.123"), "INR", "sup-1", "fp-1", input, validSig).status());
             assertEquals(1, postHits.get());
 
             // 5. queued / pending / processing / malformed -> UNKNOWN; rejected / cancelled / reversed -> FAILED.
             for (String ambStatus : new String[] { "queued", "pending", "processing" }) {
                 postBody.set("{\"id\":\"pout_a\",\"status\":\"" + ambStatus + "\"}");
-                assertEquals("UNKNOWN", connector.execute(
-                        "jti-" + ambStatus, "TR-" + ambStatus, new BigDecimal("10.00"), "INR", "fp-1", input, validSig).status());
+                assertEquals("UNKNOWN", connector.executeBound(
+                        "jti-" + ambStatus, "TR-" + ambStatus, new BigDecimal("10.00"), "INR", "sup-1", "fp-1", input, validSig).status());
             }
             postBody.set("not-json");
-            assertEquals("UNKNOWN", connector.execute(
-                    "jti-malformed", "TR-malformed", new BigDecimal("10.00"), "INR", "fp-1", input, validSig).status());
+            assertEquals("UNKNOWN", connector.executeBound(
+                    "jti-malformed", "TR-malformed", new BigDecimal("10.00"), "INR", "sup-1", "fp-1", input, validSig).status());
             for (String failStatus : new String[] { "rejected", "cancelled", "reversed" }) {
                 postBody.set("{\"id\":\"pout_f\",\"status\":\"" + failStatus + "\"}");
-                assertEquals("FAILED", connector.execute(
-                        "jti-" + failStatus, "TR-" + failStatus, new BigDecimal("10.00"), "INR", "fp-1", input, validSig).status());
+                assertEquals("FAILED", connector.executeBound(
+                        "jti-" + failStatus, "TR-" + failStatus, new BigDecimal("10.00"), "INR", "sup-1", "fp-1", input, validSig).status());
             }
 
             // 6. 400/401/403/422 -> FAILED; 409 / 429 / 500 / 302 -> UNKNOWN (no redirect followed).
             for (int rej : new int[] { 400, 401, 403, 422 }) {
                 postStatus.set(rej);
-                assertEquals("FAILED", connector.execute(
-                        "jti-" + rej, "TR-" + rej, new BigDecimal("10.00"), "INR", "fp-1", input, validSig).status());
+                assertEquals("FAILED", connector.executeBound(
+                        "jti-" + rej, "TR-" + rej, new BigDecimal("10.00"), "INR", "sup-1", "fp-1", input, validSig).status());
             }
             for (int amb : new int[] { 409, 429, 500, 302 }) {
                 postStatus.set(amb);
-                assertEquals("UNKNOWN", connector.execute(
-                        "jti-" + amb, "TR-" + amb, new BigDecimal("10.00"), "INR", "fp-1", input, validSig).status());
+                assertEquals("UNKNOWN", connector.executeBound(
+                        "jti-" + amb, "TR-" + amb, new BigDecimal("10.00"), "INR", "sup-1", "fp-1", input, validSig).status());
             }
             assertEquals(0, redirectHits.get());
 

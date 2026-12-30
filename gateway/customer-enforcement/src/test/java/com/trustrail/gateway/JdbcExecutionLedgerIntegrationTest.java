@@ -255,20 +255,28 @@ class JdbcExecutionLedgerIntegrationTest {
 
         // Node A records PENDING v2 change -> Node B immediately observes it.
         tx.executeWithoutResult(s -> nodeA.recordBeneficiaryState(
-                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 2, "PENDING", 1700000100L)));
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 2, "PENDING", 0L, 1700000100L)));
         assertEquals("PENDING", nodeB.findBeneficiaryState(tenantId, baId).orElseThrow().status());
         assertEquals(2, nodeB.findBeneficiaryState(tenantId, baId).orElseThrow().accountVersion());
 
+        // Exact duplicate update is idempotent (no error).
+        tx.executeWithoutResult(s -> nodeB.recordBeneficiaryState(
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 2, "PENDING", 0L, 1700000105L)));
+
+        // Conflicting non-revocation update at same version MUST fail closed.
+        assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(s -> nodeB.recordBeneficiaryState(
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-evil", 2, "ACTIVE", 0L, 1700000110L))));
+
         // Stale rollback (v1 < v2) on Node B MUST fail closed.
         assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(s -> nodeB.recordBeneficiaryState(
-                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v1", 1, "ACTIVE", 1700000200L))));
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v1", 1, "ACTIVE", 0L, 1700000200L))));
 
         // Revoke at v2 on Node B -> Node A sees REVOKED and cannot revert to ACTIVE even at v3.
         tx.executeWithoutResult(s -> nodeB.recordBeneficiaryState(
-                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 2, "REVOKED", 1700000300L)));
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 2, "REVOKED", 0L, 1700000300L)));
         assertEquals("REVOKED", nodeA.findBeneficiaryState(tenantId, baId).orElseThrow().status());
         assertThrows(IllegalStateException.class, () -> tx.executeWithoutResult(s -> nodeA.recordBeneficiaryState(
-                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 3, "ACTIVE", 1700000400L))));
+                tenantId, new GatewayModels.BeneficiaryState("sup-1", baId, "fp-v2", 3, "ACTIVE", 0L, 1700000400L))));
     }
 
     @Test
@@ -327,6 +335,10 @@ class JdbcExecutionLedgerIntegrationTest {
                 "USD", 300, 30, true);
         nodeA.applyRevocation(new GatewayModels.RevocationUpdateRequest("gateway-ha", "tenant-ha-pin", "", 1, 0));
         nodeB.applyRevocation(new GatewayModels.RevocationUpdateRequest("gateway-ha", "tenant-ha-pin", "", 1, 0));
+        long past = Instant.now().getEpochSecond() - 60;
+        tx.executeWithoutResult(s -> new JdbcExecutionLedger(jdbc, outboxA).recordBeneficiaryState(
+                "tenant-ha-pin",
+                new GatewayModels.BeneficiaryState("sup-1", "acct-1", "fp-verified-ha", 1, "ACTIVE", past, past)));
 
         String jti1 = UUID.randomUUID().toString();
         Map<String, Object> env1 = envelope("tenant-ha-pin", "entity-1", "gateway-ha", "4000.00", "INV-HA-1");
@@ -442,6 +454,7 @@ class JdbcExecutionLedgerIntegrationTest {
         action.put("supplierId", "sup-1");
         action.put("bankAccountId", "acct-1");
         action.put("beneficiaryFingerprint", "fp-verified-ha");
+        action.put("beneficiaryAccountVersion", 1);
         action.put("invoiceReference", invoiceRef);
         action.put("normalizedInvoiceReference", invoiceRef.toLowerCase(java.util.Locale.ROOT));
         action.put("amount", amount);

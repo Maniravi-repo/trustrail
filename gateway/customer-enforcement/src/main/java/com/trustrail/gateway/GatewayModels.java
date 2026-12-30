@@ -39,6 +39,7 @@ public record GatewayModels() {
             String accountFingerprint,
             int accountVersion,
             String status,
+            long activatesAtEpochSeconds,
             long updatedAtEpochSeconds,
             String keyId,
             String signature) { }
@@ -49,7 +50,19 @@ public record GatewayModels() {
             String accountFingerprint,
             int accountVersion,
             String status,
+            long activatesAtEpochSeconds,
             long updatedAtEpochSeconds) { }
+
+    public record BeneficiaryAckResponse(
+            String gatewayId,
+            String tenantId,
+            String supplierId,
+            String bankAccountId,
+            String accountFingerprint,
+            int accountVersion,
+            String status,
+            long activatesAtEpochSeconds,
+            boolean acknowledged) { }
 
     /**
      * Explicit hierarchical daily spending ceiling policy across three scopes:

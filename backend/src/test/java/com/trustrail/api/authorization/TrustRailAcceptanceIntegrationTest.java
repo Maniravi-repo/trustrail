@@ -1313,6 +1313,103 @@ class TrustRailAcceptanceIntegrationTest {
         assertTrue(eventTypes.contains("SUPPLIER_BANK_ACCOUNT_REVOKED"));
     }
 
+    @Test
+    void phase4BeneficiarySyncOutboxHandlesVerificationFailureRecoveryDeadLetterAndCoolingOff() {
+        // Register an active gateway for tenant A so outbox enqueues sync events.
+        String gwId = "gw-p4-" + UUID.randomUUID().toString().substring(0, 8);
+        inTx(() -> {
+            tenantContext.setTenant(fixture.tenantA);
+            adminJdbc.update("""
+                    INSERT INTO gateway_instances (tenant_id, gateway_id, name, endpoint_url, status, created_by)
+                    VALUES (?, ?, 'Phase 4 Test Gateway', 'https://gw.example.com', 'ACTIVE', ?)
+                    """, fixture.tenantA, gwId, fixture.principal.userId());
+            return null;
+        });
+
+        java.util.concurrent.atomic.AtomicBoolean gatewayUp = new java.util.concurrent.atomic.AtomicBoolean(false);
+        com.trustrail.api.security.GatewayRevocationPushService stubPush =
+                new com.trustrail.api.security.GatewayRevocationPushService(null, objectMapper, "tok") {
+                    @Override
+                    public DeliveryResult deliverBeneficiaryUpdateDetailed(
+                            String baseUrl, String targetGw, String tenantId, String supplierId,
+                            String bankAccountId, String fp, int version, String status,
+                            long activatesAt, long updatedAt, DecisionSigner signer) {
+                        return gatewayUp.get()
+                                ? new DeliveryResult(true, null)
+                                : new DeliveryResult(false, "Simulated gateway outage");
+                    }
+                };
+        com.trustrail.api.supplier.BeneficiarySyncOutboxService outbox =
+                new com.trustrail.api.supplier.BeneficiarySyncOutboxService(
+                        appJdbc, tenantContext, stubPush,
+                        TenantDecisionSignerResolver.single(keyV1), objectMapper, 2);
+        SupplierPassportService syncedSupplierService = new SupplierPassportService(
+                new SupplierRepository(appJdbc), new SupplierAuditRepository(auditChainWriter),
+                tenantContext, 86_400, outbox);
+
+        // 1. Verification succeeds while ACTIVE sync FAILS -> syncStatus=PENDING, paymentReady=false.
+        com.trustrail.api.supplier.BankAccountResponse added = inTx(() -> syncedSupplierService.addBankAccount(
+                fixture.principal, fixture.supplierId,
+                new com.trustrail.api.supplier.BankAccountCreateRequest(
+                        "fp-p4-1", "****4444", "US", "USD", "ev-p4-1")));
+        com.trustrail.api.supplier.BankAccountResponse verified = inTx(
+                () -> syncedSupplierService.verifyBankAccount(fixture.approver, added.id()));
+        assertEquals("VERIFIED", verified.verificationStatus());
+        assertEquals("PENDING", verified.syncStatus());
+        assertFalse(verified.paymentReady());
+        assertTrue(verified.activatesAt().isAfter(Instant.now()));
+
+        // 2. Second failed attempt reaches max_attempts=2 -> DEAD_LETTER + CRITICAL security incident/alert!
+        Map<String, Integer> dlqRun = inTx(() -> outbox.processPendingForAccount(
+                fixture.tenantA, added.id(), 10, Instant.now().plusSeconds(120)));
+        assertEquals(1, dlqRun.get("deadLettered"));
+        assertEquals(1L, inTx(() -> outbox.deadLetterCount(fixture.tenantA)));
+        Integer critIncidents = adminJdbc.queryForObject("""
+                SELECT COUNT(*) FROM security_incidents
+                WHERE tenant_id = ? AND category = 'BENEFICIARY_SYNC_DEAD_LETTER' AND resource_id = ?
+                """, Integer.class, fixture.tenantA, added.id());
+        assertEquals(1, critIncidents);
+
+        // 3. Requeue DEAD_LETTER, restore gateway -> SENT with acknowledged_at!
+        UUID outboxId = inTx(() -> outbox.listByAccount(fixture.tenantA, added.id()).getFirst().id());
+        assertTrue(inTx(() -> outbox.requeueDeadLetter(fixture.tenantA, outboxId)));
+        gatewayUp.set(true);
+        Map<String, Integer> recoveredRun = inTx(() -> outbox.processPendingForAccount(
+                fixture.tenantA, added.id(), 10, Instant.now().plusSeconds(5)));
+        assertEquals(1, recoveredRun.get("sent"));
+
+        // 4. Even when SYNCED, paymentReady stays FALSE while cooling-off has not expired.
+        com.trustrail.api.supplier.BankAccountResponse duringCooling = inTx(
+                () -> syncedSupplierService.getBankAccountStatus(fixture.approver, added.id()));
+        assertEquals("SYNCED", duringCooling.syncStatus());
+        assertFalse(duringCooling.paymentReady());
+
+        // 5. After cooling-off expires AND SYNCED, paymentReady becomes TRUE.
+        adminJdbc.update("UPDATE supplier_bank_accounts SET activates_at = now() - interval '1 minute' WHERE id = ?",
+                added.id());
+        com.trustrail.api.supplier.BankAccountResponse ready = inTx(
+                () -> syncedSupplierService.getBankAccountStatus(fixture.approver, added.id()));
+        assertEquals("SYNCED", ready.syncStatus());
+        assertTrue(ready.paymentReady());
+
+        // 6. Gateway unavailable during bank-account change -> PENDING v2 outbox persisted atomically.
+        gatewayUp.set(false);
+        com.trustrail.api.supplier.BankAccountResponse changed = inTx(() -> syncedSupplierService.changeBankAccount(
+                fixture.principal, added.id(),
+                new com.trustrail.api.supplier.BankAccountChangeRequest(
+                        "fp-p4-2", "****5555", "US", "USD", "ev-p4-2")));
+        assertEquals(2, changed.accountVersion());
+        assertEquals("PENDING", changed.syncStatus());
+        assertFalse(changed.paymentReady());
+
+        // Recovery delivers the v2 PENDING change cleanly.
+        gatewayUp.set(true);
+        Map<String, Integer> changeRecovered = inTx(() -> outbox.processPendingForAccount(
+                fixture.tenantA, added.id(), 10, Instant.now().plusSeconds(120)));
+        assertEquals(1, changeRecovered.get("sent"));
+        assertEquals("SYNCED", inTx(() -> outbox.syncStatusForAccount(fixture.tenantA, added.id(), 2, "PENDING")));
+    }
+
     private static DecisionSigningService generateSigner(String keyId) {
         try {
             KeyPair pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();

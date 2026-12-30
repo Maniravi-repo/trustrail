@@ -63,12 +63,7 @@ public class StripeFinanceConnector implements FinanceConnector {
             String destinationId,
             boolean verified,
             String status,
-            String activatesAt) {
-
-        public BeneficiaryDestination(String destinationId) {
-            this("", destinationId, true, "ACTIVE", "");
-        }
-    }
+            String activatesAt) { }
 
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final Set<String> ALLOWED_STATUSES = Set.of("ACTIVE", "REVOKED");
@@ -153,8 +148,8 @@ public class StripeFinanceConnector implements FinanceConnector {
             String beneficiaryFingerprint,
             String coSignInput,
             String localCoSignature) {
-        return executeBound(jti, idempotencyReference, amount, currency, null,
-                beneficiaryFingerprint, coSignInput, localCoSignature);
+        throw new SecurityException(
+                "StripeFinanceConnector disables legacy unbound execute(); use executeBound() with verified supplierId");
     }
 
     @Override
@@ -276,8 +271,11 @@ public class StripeFinanceConnector implements FinanceConnector {
                     "StripeFinanceConnector rejected execution: beneficiary status is "
                             + destination.status() + " (" + fingerprint + ")");
         }
-        if (!destination.supplierId().isBlank() && supplierId != null && !supplierId.isBlank()
-                && !destination.supplierId().equals(supplierId.trim())) {
+        if (supplierId == null || supplierId.isBlank()) {
+            throw new SecurityException(
+                    "StripeFinanceConnector rejected execution: supplierId is mandatory for bound execution");
+        }
+        if (!destination.supplierId().equals(supplierId.trim())) {
             throw new SecurityException(
                     "StripeFinanceConnector rejected execution: beneficiary supplierId mismatch for " + fingerprint);
         }
@@ -358,6 +356,10 @@ public class StripeFinanceConnector implements FinanceConnector {
                 throw new IllegalStateException("Stripe beneficiary destination entry must not be blank");
             }
             String supplierId = dest.supplierId() == null ? "" : dest.supplierId().trim();
+            if (supplierId.isBlank()) {
+                throw new IllegalStateException(
+                        "Stripe supplierId for beneficiary " + fp + " is mandatory (failing closed)");
+            }
             String destId = dest.destinationId().trim();
             if (rail == Rail.CONNECT_TRANSFER) {
                 if (!destId.startsWith("acct_") || destId.length() <= 5) {

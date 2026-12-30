@@ -176,18 +176,21 @@ public class GatewayRevocationPushService {
         }
     }
 
+    public record DeliveryResult(boolean acknowledged, String error) { }
+
     public static String canonicalBeneficiaryUpdateInput(
             String gatewayId, String tenantId, String supplierId, String bankAccountId,
-            String accountFingerprint, int accountVersion, String status, long updatedAtEpochSeconds) {
+            String accountFingerprint, int accountVersion, String status,
+            long activatesAtEpochSeconds, long updatedAtEpochSeconds) {
         return "TRUSTRAIL:BENEFICIARY:V1:" + gatewayId + ":" + tenantId + ":" + supplierId + ":"
                 + bankAccountId + ":" + accountFingerprint + ":" + accountVersion + ":"
-                + status + ":" + updatedAtEpochSeconds;
+                + status + ":" + activatesAtEpochSeconds + ":" + updatedAtEpochSeconds;
     }
 
     public int pushBeneficiaryUpdate(
             UUID tenantId, UUID supplierId, UUID bankAccountId,
             String accountFingerprint, int accountVersion, String status,
-            java.time.Instant updatedAt, DecisionSigner signer) {
+            long activatesAtEpochSeconds, java.time.Instant updatedAt, DecisionSigner signer) {
         if (gatewayAuthToken.isBlank() || signer == null || jdbcTemplate == null) {
             return 0;
         }
@@ -202,7 +205,8 @@ public class GatewayRevocationPushService {
             String gatewayId = String.valueOf(gw.get("gateway_id"));
             String endpoint = String.valueOf(gw.get("endpoint_url")).trim().replaceAll("/+$", "");
             if (deliverBeneficiaryUpdate(endpoint, gatewayId, tenantId.toString(), supplierId.toString(),
-                    bankAccountId.toString(), accountFingerprint, accountVersion, status, epochSeconds, signer)) {
+                    bankAccountId.toString(), accountFingerprint, accountVersion, status,
+                    activatesAtEpochSeconds, epochSeconds, signer)) {
                 pushed++;
             }
         }
@@ -212,15 +216,28 @@ public class GatewayRevocationPushService {
     boolean deliverBeneficiaryUpdate(
             String baseUrl, String gatewayId, String tenantId, String supplierId,
             String bankAccountId, String accountFingerprint, int accountVersion,
-            String status, long updatedAtEpochSeconds, DecisionSigner signer) {
+            String status, long activatesAtEpochSeconds, long updatedAtEpochSeconds, DecisionSigner signer) {
+        return deliverBeneficiaryUpdateDetailed(
+                baseUrl, gatewayId, tenantId, supplierId, bankAccountId,
+                accountFingerprint, accountVersion, status, activatesAtEpochSeconds,
+                updatedAtEpochSeconds, signer).acknowledged();
+    }
+
+    public DeliveryResult deliverBeneficiaryUpdateDetailed(
+            String baseUrl, String gatewayId, String tenantId, String supplierId,
+            String bankAccountId, String accountFingerprint, int accountVersion,
+            String status, long activatesAtEpochSeconds, long updatedAtEpochSeconds, DecisionSigner signer) {
         try {
+            if (gatewayAuthToken.isBlank()) {
+                return new DeliveryResult(false, "Gateway push auth token is not configured");
+            }
             if (baseUrl == null || baseUrl.isBlank() || gatewayId == null || gatewayId.isBlank() || signer == null) {
-                return false;
+                return new DeliveryResult(false, "Missing endpoint, gatewayId, or signer");
             }
             String trimmedGw = gatewayId.trim();
             String canonical = canonicalBeneficiaryUpdateInput(
                     trimmedGw, tenantId, supplierId, bankAccountId,
-                    accountFingerprint, accountVersion, status, updatedAtEpochSeconds);
+                    accountFingerprint, accountVersion, status, activatesAtEpochSeconds, updatedAtEpochSeconds);
             String signature = signer.sign(canonical.getBytes(StandardCharsets.UTF_8));
             URI validatedBase = endpointValidator.validateAndNormalize(baseUrl);
             URI uri = URI.create(validatedBase.toString().replaceAll("/+$", "") + "/gateway/v1/beneficiaries");
@@ -232,6 +249,7 @@ public class GatewayRevocationPushService {
             payload.put("accountFingerprint", accountFingerprint);
             payload.put("accountVersion", accountVersion);
             payload.put("status", status);
+            payload.put("activatesAtEpochSeconds", activatesAtEpochSeconds);
             payload.put("updatedAtEpochSeconds", updatedAtEpochSeconds);
             payload.put("keyId", signer.keyId());
             payload.put("signature", signature);
@@ -242,19 +260,50 @@ public class GatewayRevocationPushService {
                     .header("X-Revocation-Auth", gatewayAuthToken)
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
-            HttpResponse<Void> response = clientForGateway(trimmedGw)
-                    .send(request, HttpResponse.BodyHandlers.discarding());
-            return response.statusCode() >= 200 && response.statusCode() < 300;
+            HttpResponse<String> response = clientForGateway(trimmedGw)
+                    .send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            int code = response.statusCode();
+            if (code < 200 || code >= 300) {
+                return new DeliveryResult(false, "Gateway returned HTTP " + code);
+            }
+            return verifyExplicitAck(response.body(), trimmedGw, tenantId, supplierId,
+                    bankAccountId, accountFingerprint, accountVersion, status, activatesAtEpochSeconds);
         } catch (IllegalArgumentException exception) {
             LOGGER.warn("Gateway beneficiary push rejected endpoint {}: {}", baseUrl, exception.getMessage());
-            return false;
+            return new DeliveryResult(false, exception.getMessage());
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             LOGGER.warn("Gateway beneficiary push interrupted for {}", baseUrl);
-            return false;
+            return new DeliveryResult(false, "Interrupted awaiting gateway acknowledgment");
         } catch (Exception exception) {
             LOGGER.warn("Gateway beneficiary push failed for {}: {}", baseUrl, exception.getMessage());
-            return false;
+            return new DeliveryResult(false, exception.getMessage());
+        }
+    }
+
+    private DeliveryResult verifyExplicitAck(
+            String body, String gatewayId, String tenantId, String supplierId,
+            String bankAccountId, String accountFingerprint, int accountVersion,
+            String status, long activatesAtEpochSeconds) {
+        if (body == null || body.isBlank()) {
+            return new DeliveryResult(false, "Missing explicit gateway acknowledgment body");
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode ack = objectMapper.readTree(body);
+            boolean ok = ack.path("acknowledged").asBoolean(false)
+                    && gatewayId.equals(ack.path("gatewayId").asText(""))
+                    && tenantId.equals(ack.path("tenantId").asText(""))
+                    && supplierId.equals(ack.path("supplierId").asText(""))
+                    && bankAccountId.equals(ack.path("bankAccountId").asText(""))
+                    && accountFingerprint.equals(ack.path("accountFingerprint").asText(""))
+                    && ack.path("accountVersion").asInt(-1) == accountVersion
+                    && status.equals(ack.path("status").asText(""))
+                    && ack.path("activatesAtEpochSeconds").asLong(-1L) == activatesAtEpochSeconds;
+            return ok
+                    ? new DeliveryResult(true, null)
+                    : new DeliveryResult(false, "Gateway acknowledgment did not match beneficiary update payload");
+        } catch (Exception exception) {
+            return new DeliveryResult(false, "Malformed gateway acknowledgment JSON");
         }
     }
 }

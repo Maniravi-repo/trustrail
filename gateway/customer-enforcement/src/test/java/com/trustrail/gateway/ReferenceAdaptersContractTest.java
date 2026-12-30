@@ -191,12 +191,16 @@ class ReferenceAdaptersContractTest {
                             new BigDecimal("10000.00"), new BigDecimal("10000.00"), new BigDecimal("10000.00"),
                             "USD", 300, 30, true);
                     enforcer.applyRevocation(new GatewayModels.RevocationUpdateRequest("gw-prod-1", "tenant-prod", "", 1, 0));
+                    long past = Instant.now().getEpochSecond() - 60;
+                    ledger.recordBeneficiaryState("tenant-prod",
+                            new GatewayModels.BeneficiaryState("sup-1", "acct-1", "fp-bank-1", 1, "ACTIVE", past, past));
 
                     Map<String, Object> action = new LinkedHashMap<>();
                     action.put("type", "INVOICE_PAYMENT");
                     action.put("supplierId", "sup-1");
                     action.put("bankAccountId", "acct-1");
                     action.put("beneficiaryFingerprint", "fp-bank-1");
+                    action.put("beneficiaryAccountVersion", 1);
                     action.put("invoiceReference", "INV-ADAPT-1");
                     action.put("normalizedInvoiceReference", "inv-adapt-1");
                     action.put("amount", "250.00");

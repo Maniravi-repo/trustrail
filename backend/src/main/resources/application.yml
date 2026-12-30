@@ -48,6 +48,11 @@ trustrail:
     webhook-secret: ${TRUSTRAIL_ALERT_WEBHOOK_SECRET:}
   gateway:
     push-auth-token: ${TRUSTRAIL_GATEWAY_PUSH_AUTH_TOKEN:}
+    beneficiary-sync:
+      scheduler-enabled: ${TRUSTRAIL_BENEFICIARY_SYNC_SCHEDULER_ENABLED:false}
+      poll-interval-ms: ${TRUSTRAIL_BENEFICIARY_SYNC_POLL_INTERVAL_MS:10000}
+      batch-size: ${TRUSTRAIL_BENEFICIARY_SYNC_BATCH_SIZE:25}
+      max-attempts: ${TRUSTRAIL_BENEFICIARY_SYNC_MAX_ATTEMPTS:8}
     egress:
       allow-private-endpoints: ${TRUSTRAIL_GATEWAY_EGRESS_ALLOW_PRIVATE_ENDPOINTS:false}
       allowed-hosts: ${TRUSTRAIL_GATEWAY_EGRESS_ALLOWED_HOSTS:}

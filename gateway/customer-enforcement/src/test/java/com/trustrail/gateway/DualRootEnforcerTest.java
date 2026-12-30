@@ -73,6 +73,11 @@ class DualRootEnforcerTest {
                 new BigDecimal("10000.00"), new BigDecimal("10000.00"), new BigDecimal("10000.00"),
                 "USD", 300, 30, true);
         enforcer.applyRevocation(new GatewayModels.RevocationUpdateRequest(GATEWAY_ID, EXPECTED_TENANT, "", 1, 0));
+        long past = Instant.now().getEpochSecond() - 60;
+        for (String fp : List.of("fp-verified-1", "fp-good", "fp-1")) {
+            ledger.recordBeneficiaryState(EXPECTED_TENANT,
+                    new GatewayModels.BeneficiaryState("sup-501", "acct-" + fp, fp, 1, "ACTIVE", past, past));
+        }
     }
 
     @AfterEach
@@ -370,8 +375,9 @@ class DualRootEnforcerTest {
         Map<String, Object> action = new LinkedHashMap<>();
         action.put("type", "INVOICE_PAYMENT");
         action.put("supplierId", "sup-501");
-        action.put("bankAccountId", "acct-901");
+        action.put("bankAccountId", "acct-" + fingerprint);
         action.put("beneficiaryFingerprint", fingerprint);
+        action.put("beneficiaryAccountVersion", 1);
         action.put("invoiceReference", invoiceRef);
         action.put("normalizedInvoiceReference", invoiceRef.toLowerCase(java.util.Locale.ROOT));
         action.put("amount", amount);

@@ -70,7 +70,11 @@ class StripeFinanceConnectorTest {
         assertThrows(IllegalArgumentException.class, () -> new StripeFinanceConnector(
                 om, pubB64, "http://api.stripe.com", "sk_test_123", false,
                 StripeFinanceConnector.Rail.CONNECT_TRANSFER, connectMap, null));
-        // Wrong destination prefix for rail MUST fail closed at startup.
+        // Wrong destination prefix or blank supplierId MUST fail closed at startup.
+        assertThrows(IllegalStateException.class, () -> new StripeFinanceConnector(
+                om, pubB64, "https://api.stripe.com", "sk_test_123", false,
+                StripeFinanceConnector.Rail.CONNECT_TRANSFER,
+                Map.of("fp-1", new StripeFinanceConnector.BeneficiaryDestination("", "acct_123", true, "ACTIVE", "")), null));
         assertThrows(IllegalStateException.class, () -> new StripeFinanceConnector(
                 om, pubB64, "https://api.stripe.com", "sk_test_123", false,
                 StripeFinanceConnector.Rail.CONNECT_TRANSFER, payoutMap, null));
@@ -110,8 +114,8 @@ class StripeFinanceConnectorTest {
                     StripeFinanceConnector.Rail.CONNECT_TRANSFER, connectMap, clientSsl);
             assertFalse(transfer.isSimulated());
 
-            GatewayModels.ExecutionOutcome transferred = transfer.execute(
-                    "jti-1", "TR-1", new BigDecimal("123.45"), "USD", "fp-1", input, validSig);
+            GatewayModels.ExecutionOutcome transferred = transfer.executeBound(
+                    "jti-1", "TR-1", new BigDecimal("123.45"), "USD", "sup-1", "fp-1", input, validSig);
             assertEquals("SUCCEEDED", transferred.status());
             assertEquals("tr_123", transferred.executionReference());
             assertEquals("/v1/transfers", lastPath.get());
@@ -123,7 +127,13 @@ class StripeFinanceConnectorTest {
             assertTrue(lastForm.get().contains("transfer_group=TR-1"));
             assertTrue(lastForm.get().contains("metadata[trustrail_jti]=jti-1"));
 
-            // Unmapped, cross-supplier, revoked, unverified, and cooling-off beneficiaries blocked with ZERO HTTP calls.
+            // Legacy unbound execute(), null/blank/cross-supplier, unmapped, revoked, unverified, and cooling-off blocked with ZERO HTTP calls.
+            assertThrows(SecurityException.class, () -> transfer.execute(
+                    "jti-unbound", "TR-unbound", new BigDecimal("10.00"), "USD", "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-null-sup", "TR-null-sup", new BigDecimal("10.00"), "USD", null, "fp-1", input, validSig));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-blank-sup", "TR-blank-sup", new BigDecimal("10.00"), "USD", "  ", "fp-1", input, validSig));
             assertThrows(SecurityException.class, () -> transfer.executeBound(
                     "jti-u", "TR-u", new BigDecimal("10.00"), "USD", "sup-1", "fp-unknown", input, validSig));
             assertThrows(SecurityException.class, () -> transfer.executeBound(
@@ -137,53 +147,53 @@ class StripeFinanceConnectorTest {
             assertEquals(1, postHits.get());
 
             // Forged co-signature blocked with ZERO HTTP calls.
-            assertThrows(SecurityException.class, () -> transfer.execute(
-                    "jti-bad", "TR-bad", new BigDecimal("10.00"), "USD", "fp-1", input, "forged"));
+            assertThrows(SecurityException.class, () -> transfer.executeBound(
+                    "jti-bad", "TR-bad", new BigDecimal("10.00"), "USD", "sup-1", "fp-1", input, "forged"));
             assertEquals(1, postHits.get());
 
             // Reversed transfer -> FAILED; malformed -> UNKNOWN.
             postBody.set("{\"id\":\"tr_rev\",\"reversed\":true}");
-            assertEquals("FAILED", transfer.execute(
-                    "jti-rev", "TR-rev", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+            assertEquals("FAILED", transfer.executeBound(
+                    "jti-rev", "TR-rev", new BigDecimal("10.00"), "USD", "sup-1", "fp-1", input, validSig).status());
             postBody.set("{\"id\":\"po_wrong_prefix\"}");
-            assertEquals("UNKNOWN", transfer.execute(
-                    "jti-badid", "TR-badid", new BigDecimal("10.00"), "USD", "fp-1", input, validSig).status());
+            assertEquals("UNKNOWN", transfer.executeBound(
+                    "jti-badid", "TR-badid", new BigDecimal("10.00"), "USD", "sup-1", "fp-1", input, validSig).status());
 
             // --- Part B: PAYOUT (explicit verified external bank account ba_...) ---
             StripeFinanceConnector payout = new StripeFinanceConnector(
                     om, pubB64, baseUrl, "sk_test_sandbox_2026", false,
                     StripeFinanceConnector.Rail.PAYOUT, payoutMap, clientSsl);
             postBody.set("{\"id\":\"po_123\",\"status\":\"paid\"}");
-            GatewayModels.ExecutionOutcome paid = payout.execute(
-                    "jti-po", "TR-po", new BigDecimal("50.00"), "USD", "fp-bank", input, validSig);
+            GatewayModels.ExecutionOutcome paid = payout.executeBound(
+                    "jti-po", "TR-po", new BigDecimal("50.00"), "USD", "sup-bank", "fp-bank", input, validSig);
             assertEquals("SUCCEEDED", paid.status());
             assertEquals("/v1/payouts", lastPath.get());
             assertTrue(lastForm.get().contains("destination=ba_verified_001"));
 
             postBody.set("{\"id\":\"po_p\",\"status\":\"pending\"}");
-            assertEquals("UNKNOWN", payout.execute(
-                    "jti-p", "TR-p", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
+            assertEquals("UNKNOWN", payout.executeBound(
+                    "jti-p", "TR-p", new BigDecimal("10.00"), "USD", "sup-bank", "fp-bank", input, validSig).status());
             postBody.set("{\"id\":\"po_t\",\"status\":\"in_transit\"}");
-            assertEquals("UNKNOWN", payout.execute(
-                    "jti-t", "TR-t", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
+            assertEquals("UNKNOWN", payout.executeBound(
+                    "jti-t", "TR-t", new BigDecimal("10.00"), "USD", "sup-bank", "fp-bank", input, validSig).status());
             postBody.set("{\"id\":\"po_f\",\"status\":\"failed\"}");
-            assertEquals("FAILED", payout.execute(
-                    "jti-f", "TR-f", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
+            assertEquals("FAILED", payout.executeBound(
+                    "jti-f", "TR-f", new BigDecimal("10.00"), "USD", "sup-bank", "fp-bank", input, validSig).status());
 
             // Sub-cent precision rejected locally.
             int hitsBefore = postHits.get();
-            assertEquals("FAILED", payout.execute(
-                    "jti-sub", "TR-sub", new BigDecimal("10.123"), "USD", "fp-bank", input, validSig).status());
+            assertEquals("FAILED", payout.executeBound(
+                    "jti-sub", "TR-sub", new BigDecimal("10.123"), "USD", "sup-bank", "fp-bank", input, validSig).status());
             assertEquals(hitsBefore, postHits.get());
 
             // 422 -> FAILED; 409 / 429 / 500 / 302 -> UNKNOWN (no redirect followed).
             postStatus.set(422);
-            assertEquals("FAILED", payout.execute(
-                    "jti-422", "TR-422", new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
+            assertEquals("FAILED", payout.executeBound(
+                    "jti-422", "TR-422", new BigDecimal("10.00"), "USD", "sup-bank", "fp-bank", input, validSig).status());
             for (int amb : new int[] { 409, 429, 500, 302 }) {
                 postStatus.set(amb);
-                assertEquals("UNKNOWN", payout.execute(
-                        "jti-" + amb, "TR-" + amb, new BigDecimal("10.00"), "USD", "fp-bank", input, validSig).status());
+                assertEquals("UNKNOWN", payout.executeBound(
+                        "jti-" + amb, "TR-" + amb, new BigDecimal("10.00"), "USD", "sup-bank", "fp-bank", input, validSig).status());
             }
             assertEquals(0, redirectHits.get());
 

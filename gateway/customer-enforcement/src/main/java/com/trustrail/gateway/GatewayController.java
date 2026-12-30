@@ -76,7 +76,7 @@ public class GatewayController {
     }
 
     @PostMapping("/beneficiaries")
-    public GatewayModels.BeneficiaryState applyBeneficiaryUpdate(
+    public GatewayModels.BeneficiaryAckResponse applyBeneficiaryUpdate(
             @RequestHeader(value = "X-Revocation-Auth", required = false) String revocationToken,
             @RequestBody GatewayModels.BeneficiaryStatusUpdateRequest request) {
         requireRevocationAuth(revocationToken);
