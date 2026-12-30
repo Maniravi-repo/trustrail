@@ -20,7 +20,8 @@
 | [#11](https://github.com/Maniravi-repo/trustrail/pull/11) | `feat/razorpayx-finance-connector` → `main` | Merged (`8ae50b7`) | `RazorpayXFinanceConnector` (`rzp_live_` guard, `X-Payout-Idempotency`, contract tests) |
 | [#12](https://github.com/Maniravi-repo/trustrail/pull/12) | `harden/review-p1-p2-remediation` → `main` | Merged (`4cf21d5`) | Mandatory prod hardware-backed signers, Terraform Stage 3 IAM fix, `TenantDecisionSignerResolver`, duplicate-key checks, beneficiary change/revoke lifecycle, signed mTLS beneficiary sync, opt-in AWS KMS ITs, Terraform CI validation |
 | [#13](https://github.com/Maniravi-repo/trustrail/pull/13) | `harden/phase4-beneficiary-lifecycle` → `main` | Merged (`e6209cc`) | Phase 4: transactional `beneficiary_sync_outbox` (`V12`) with backoff/DLQ/alerts + `BeneficiarySyncOutboxScheduler`, explicit gateway acknowledgment & signed `activatesAt` cooling-off (`V4`), fail-closed missing-state rejection in `DualRootEnforcer`, mandatory `supplierId` binding & disabled unbound `execute()` on Stripe/RazorpayX |
-| #14 | `harden/prod-scheduler-guard-and-staging-manifests` → `main` | Open | Mandatory `beneficiary-sync.scheduler-enabled=true` in `BackendProductionConfigValidator`, staging production manifest templates & pilot checklist (`infra/staging/`) |
+| [#14](https://github.com/Maniravi-repo/trustrail/pull/14) | `harden/prod-scheduler-guard-and-staging-manifests` → `main` | Merged (`917014e`) | Mandatory `beneficiary-sync.scheduler-enabled=true` in `BackendProductionConfigValidator`, staging production manifest templates & pilot checklist (`infra/staging/`) |
+| #15 | `docs/sync-openapi-and-residual-risks` → `main` | Open | Sync `openapi.yaml`, `api-contract.md` (5 Phase 4 beneficiary/outbox endpoints), and `residual-risks.md` (`RR-007`/`RR-008`) with current `main` |
 
 ## 2. Gate Criteria Status
 
